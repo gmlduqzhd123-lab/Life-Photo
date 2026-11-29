@@ -1,3 +1,5 @@
+import {applyPartialReview,isPartialOutput,PARTIAL_REVIEWS} from './event-status.mjs?v=event-review-queue';
+
 export function normalizeEvent(event) {
   if (Array.isArray(event.groups)) return event;
   const groups = Array.from({length:event.total}, (_, index) => index < event.completed ? 'done' : 'waiting');
@@ -109,6 +111,35 @@ export function confirmEventPrint(event,numbers) {
     reprint:(event.reprint || []).filter(number => !groups.has(number)),revision:event.revision + 1};
 }
 
+export function reviewEventOutput(event,number,decision) {
+  if (!Number.isInteger(number) || event.groups[number - 1] !== 'done' || event.retry === number) {
+    throw Error('재촬영을 마친 뒤 일부 저장 기록을 확인해 주세요.');
+  }
+  const output = applyPartialReview(event.outputs?.[number],decision);
+  return {...event,outputs:{...event.outputs,[number]:output},revision:event.revision + 1};
+}
+
+export function eventPrintBatchCandidates(event,batchNumber) {
+  const batch = event.printBatches?.find(entry => entry.number === batchNumber);
+  return (batch?.groups || []).filter(({number}) =>
+    event.groups[number - 1] === 'done' && event.retry !== number && eventPrintLabel(event,number) !== '인쇄 확인'
+    && latestPrintBatch(event,number)?.number === batchNumber);
+}
+
+export function settleEventPrintBatch(event,batchNumber,reprintNumbers) {
+  const candidates = eventPrintBatchCandidates(event,batchNumber);
+  const exceptions = new Set(reprintNumbers);
+  if (!candidates.length || [...exceptions].some(number => !candidates.some(group => group.number === number))) {
+    throw Error('이 묶음의 미확인 모둠을 다시 확인해 주세요.');
+  }
+  const printed = new Set(event.printed), reprint = new Set(event.reprint);
+  for (const {number} of candidates) {
+    if (exceptions.has(number)) { printed.delete(number); reprint.add(number); }
+    else { reprint.delete(number); printed.add(number); }
+  }
+  return {...event,printed:[...printed],reprint:[...reprint],revision:event.revision + 1};
+}
+
 function validOutput({captured,target}) {
   return Number.isInteger(target) && target >= 2 && target <= 4
     && Number.isInteger(captured) && captured >= 1 && captured <= target;
@@ -154,7 +185,9 @@ export function archiveEvent(current,report,closedAt) {
     const output = event.outputs?.[number];
     if (groups[index] === 'done' && output && validOutput(output)) {
       const version = eventOutputVersion(output);
-      outputs[number] = {captured:output.captured,target:output.target,...(version ? {version} : {})};
+      const partialReview = isPartialOutput(output) && PARTIAL_REVIEWS.includes(output.partialReview) ? output.partialReview : undefined;
+      outputs[number] = {captured:output.captured,target:output.target,...(version ? {version} : {}),
+        ...(partialReview ? {partialReview} : {})};
     }
   }
   const round = event.round ? {date:event.round.date,code:event.round.code} : undefined;

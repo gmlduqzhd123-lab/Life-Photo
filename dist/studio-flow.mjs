@@ -1,4 +1,5 @@
-import {eventFilePrefix,eventFilenamePart,eventOutputLabel,eventOutputRoute,eventOutputVersion,eventPrintLabel} from './event-mode.mjs?v=event-wrapup';
+import {eventFilePrefix,eventFilenamePart,eventOutputLabel,eventOutputRoute,eventOutputVersion,eventPrintLabel} from './event-mode.mjs?v=event-review-queue';
+import {partialReviewLabel} from './event-status.mjs?v=event-review-queue';
 
 const anchors = {
   'track-finish':{center:600,feet:801,height:560},
@@ -83,14 +84,15 @@ export function eventReportCsv(event,report) {
   }).join(',');
   const rows = report?.rows || inspectEventFiles(event,[]).rows;
   return '\uFEFF' + [
-    csvLine(['행사','모둠','진행 상태','저장 파일 확인','중복 파일 수','재출력','저장한 컷','행사일','회차','인쇄 상태','확정 사진 버전','이전 파일 수','미확정 파일 수']),
+    csvLine(['행사','모둠','진행 상태','저장 파일 확인','중복 파일 수','재출력','저장한 컷','행사일','회차','인쇄 상태','확정 사진 버전','이전 파일 수','미확정 파일 수','일부 저장 검토']),
     ...rows.map(row => {
       const checked = !!report && row.checked !== false;
       return csvLine([event.title,row.number,eventGroupLabels[row.group],
         !checked ? '미점검' : row.files ? row.files + '개' : row.missing ? '누락' : '없음',
         checked ? row.duplicates : '',row.reprint ? '필요' : '',eventOutputLabel(row.output),
         event.round?.date || '',event.round?.code || '',row.printStatus ?? eventPrintLabel(event,row.number),
-        row.output ? eventOutputVersion(row.output) || '최초' : '',checked ? row.older ?? 0 : '',checked ? row.newer ?? 0 : '']);
+        row.output ? eventOutputVersion(row.output) || '최초' : '',checked ? row.older ?? 0 : '',checked ? row.newer ?? 0 : '',
+        partialReviewLabel(row.output)]);
     })
   ].join('\r\n') + '\r\n';
 }

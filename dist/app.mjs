@@ -1,5 +1,5 @@
 import {BACKGROUND_FILTERS,BUILT_IN_BACKGROUNDS,listBackgrounds,searchBackgrounds} from './background-catalog.mjs?v=mobile-ux';
-import {canRetryGroup,changeEventGroup,eventGroupNumber,eventGroupTotal,eventFilename,eventFilenamePart,eventFilePrefix,eventOutputLabel,eventPrintLabel,eventRound,latestPrintBatch} from './event-mode.mjs?v=event-wrapup';
+import {canRetryGroup,changeEventGroup,eventGroupNumber,eventGroupTotal,eventFilename,eventFilenamePart,eventFilePrefix,eventOutputLabel,eventPrintLabel,eventRound,latestPrintBatch,eventPrintBatchCandidates} from './event-mode.mjs?v=event-review-queue';
 import {normalizeAdjustment} from './photo-adjust.mjs';
 import {createPrintPdf} from './print-pdf.mjs?v=event-workflow';
 import {paintStroke} from './brush.mjs';
@@ -7,13 +7,17 @@ import {CUT_W,CUT_H,MISSIONS,uid,clamp,newProject,personItems,addItem,arrangePeo
 import {drawCut,renderProject,loadImage,makeDecoration,forgetImage,drawPaperPreview,cover} from './render.mjs?v=event-workflow';
 import {readPhoto,inspectPhoto,makeCutout,canvasBlob} from './image-tools.mjs?v=event-workflow';
 import {initSegmenter,segmentPhoto,resetSegmenter,setStatusListener} from './segment-client.mjs';
-import {readSaved,saveSettings,clearSaved,listLessons,getLesson,saveLesson,deleteLesson,readClassroom,clearClassroom,saveClassroom,readEvent,startEvent,advanceEvent,setEventReprint,markEventPrinted,finishEvent,readRecentEvents,setStationPlan,listStationResultRounds,readStationResults,saveStationResults,saveEventPrintBatch,restoreEventBackup,updateStationPrint,recordEventBackup,applyActiveStationAssignment} from './storage.mjs?v=event-wrapup';
-import {suggestedPlacement,inspectEventFiles,eventReportCsv,eventGroupLabels,cameraCrop,cameraGuideBox} from './studio-flow.mjs?v=event-wrapup';
-import {applyStationAssignment,mergeStationResults,openStationAssignment,previewStationTransfer,stationAssignment,stationNumbers,stationPlan,stationResult} from './event-stations.mjs?v=event-wrapup';
-import {eventBackup,openEventBackup} from './event-backup.mjs?v=event-wrapup';
-import {batchPrintFileLimit,setupBatchPrint} from './batch-print.mjs?v=event-wrapup';
-import {selectStationBatch,stationPrintView} from './station-print.mjs?v=event-wrapup';
+import {readSaved,saveSettings,clearSaved,listLessons,getLesson,saveLesson,deleteLesson,readClassroom,clearClassroom,saveClassroom,readEvent,startEvent,advanceEvent,setEventReprint,markEventPrinted,finishEvent,readRecentEvents,setStationPlan,listStationResultRounds,readStationResults,saveStationResults,saveEventPrintBatch,restoreEventBackup,updateStationPrint,recordEventBackup,applyActiveStationAssignment} from './storage.mjs?v=event-review-queue';
+import {suggestedPlacement,inspectEventFiles,eventReportCsv,eventGroupLabels,cameraCrop,cameraGuideBox} from './studio-flow.mjs?v=event-review-queue';
+import {applyStationAssignment,mergeStationResults,openStationAssignment,previewStationTransfer,stationAssignment,stationKey,stationNumbers,stationPlan,stationResult} from './event-stations.mjs?v=event-review-queue';
+import {eventBackup,openEventBackup} from './event-backup.mjs?v=event-review-queue';
+import {batchPrintFileLimit,setupBatchPrint} from './batch-print.mjs?v=event-review-queue';
+import {selectStationBatch,stationPrintBatchCandidates,stationPrintView} from './station-print.mjs?v=event-review-queue';
+import {recordEventPrintBatchOutcome,reviewEventPartial} from './storage.mjs?v=event-review-queue';
+import {eventCaptureSummary,eventCaptureSummaryText,isPartialOutput,matchesGroupNumber,partialReviewLabel} from './event-status.mjs?v=event-review-queue';
+import {appendCollectionPhotos,createStationCollection,inspectStationCollectionPhotos,readStationCollection} from './station-collection.mjs?v=event-review-queue';
 import {EVENT_TEMPLATES,builtInEventPreset} from './event-templates.mjs?v=event-workflow';
+import {previewStationIntake} from './station-intake.mjs?v=event-review-queue';
 
 const $=id=>document.getElementById(id),on=(id,event,fn)=>$(id).addEventListener(event,fn);
 const assets = new Map();
@@ -54,7 +58,7 @@ let cameraConnecting = false;
 let cameraDelayed = false;
 let cameraWaitTimer;
 let previewRevision = 0;
-const OFFLINE_VERSION='imagine-four-offline-v22';let favorites=new Set();try{favorites=new Set(JSON.parse(localStorage.getItem('booth-favorite-backgrounds')||'[]'));}catch{}
+const OFFLINE_VERSION='imagine-four-offline-v23';let favorites=new Set();try{favorites=new Set(JSON.parse(localStorage.getItem('booth-favorite-backgrounds')||'[]'));}catch{}
 const cut=()=>project.cuts[active],item=()=>cut().items.find(x=>x.id===selected),currentAsset=()=>item()&&assets.get(item().assetId);
 function message(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5500);}
 function safe(fn){return async(...args)=>{try{await fn(...args);}catch(e){if(e.name!=='AbortError')message(e.message||'다시 시도해 주세요.');}};}
@@ -62,6 +66,8 @@ function record(){history.record(project);}
 function mutate(fn){if(busy)return;record();fn();cleanAssets();render();}
 function cleanAssets(){const used=new Set([...project.cuts,...history.past.flatMap(x=>x.cuts),...history.future.flatMap(x=>x.cuts)].flatMap(c=>c.items.map(i=>i.assetId)));for(const [id,a]of assets){if(used.has(id))continue;assets.delete(id);if(a.image instanceof ImageBitmap)a.image.close();}}
 function isDirty(){return project.cuts.some(c=>c.items.length);}
+function simpleCaptureEnabled(){return !!eventSession && eventPreset?.simpleCapture === true;}
+function quickCaptureEnabled(){return !!eventPreset?.quickCapture || simpleCaptureEnabled();}
 function setBusy(value,label='인물을 오리고 있어요'){busy=value;$('busy').hidden=!value;$('busy-label').textContent=label;renderControls();}
 function scrollToStage() {
   if (mobileLayout.matches) $('workspace-editor').scrollIntoView({block: 'start'});
@@ -423,15 +429,22 @@ function renderControls(){
  $('start-import').disabled = busy || running;
  if (step !== 'camera') cameraInterrupted = false;
  const remaining = project.count - photographedProject(project).count;
- $('quick-capture-note').hidden = !eventPreset?.quickCapture;
+ const simple = simpleCaptureEnabled();
+ $('simple-start').hidden = $('simple-capture-note').hidden = !simple;
+ $('go-camera').hidden = simple;
+ $('simple-start').disabled = busy || running || cameraConnecting;
+ $('capture').hidden = simple && !replaceTarget;
+ $('auto-capture').hidden = simple && !!replaceTarget;
+ document.body.toggleAttribute('data-event-replacing',simple && !!replaceTarget);
+ $('quick-capture-note').hidden = !quickCaptureEnabled() || !!replaceTarget || simple;
  $('camera-resume').hidden = step !== 'camera' || !cameraInterrupted || !!stream || cameraConnecting || running;
  $('camera-resume').textContent = remaining
    ? '촬영이 멈췄어요. 이 탭에서 남은 ' + remaining + '컷을 이어서 찍을 수 있어요.'
    : '촬영이 멈췄어요. 찍은 컷은 이 탭에 남아 있어요.';
- $('start-camera').textContent = cameraInterrupted || cameraFailed ? '카메라 다시 켜기' : '카메라 켜기';
+ $('start-camera').textContent = cameraInterrupted || cameraFailed ? '카메라 다시 켜기' : simple && !replaceTarget ? '촬영 시작' : '카메라 켜기';
  renderBackgroundFeedback();
  document.querySelectorAll('#cut-grid button').forEach(b=>b.disabled=busy||running);document.querySelectorAll('#background-grid button').forEach(b=>b.disabled=busy||running||settings.lockBackground);$('all-backgrounds').disabled=$('current-background-only').disabled=busy||running||settings.lockBackground;$('undo').disabled=busy||running||!history.past.length;$('redo').disabled=busy||running||!history.future.length;renderFinishControls();$('capture').textContent=`${settings.timer}초 후 촬영`;$('auto-capture').textContent=`${project.count||4}컷 연속 촬영`;$('capture').disabled=!stream||cameraConnecting||busy||running;$('start-camera').hidden=!!stream;$('start-camera').disabled=cameraConnecting||busy||running;$('keep-camera').disabled=busy||running;$('stop-camera').hidden=!stream;$('switch-camera').disabled=!stream||cameraConnecting||busy||running;$('auto-capture').disabled=!stream||cameraConnecting||busy||running||!!replaceTarget||!remaining;$('stop-capture').hidden=!running;$('photo-input').disabled=busy||running;$('photo-browse').disabled=busy||running;for(const id of ['go-camera','demo-fill','teacher-open','add-person','retake','clear-cut','next-cut','show-finish','new-group'])$(id).disabled=busy||running;document.querySelectorAll('[data-step]').forEach(b=>b.disabled=busy||running);renderOriginalControls();$('background-fit').disabled=busy||settings.lockBackground;$('background-theme').disabled=busy||running;$('background-all').disabled=busy||running;$('background-favorites').disabled=busy||running;$('scene').setAttribute('aria-busy',String(busy));$('classroom-mode-exit').disabled=busy||running;
- const quick = !!eventPreset?.quickCapture && !replaceTarget && remaining > 0;
+ const quick = quickCaptureEnabled() && !replaceTarget && remaining > 0;
  $('auto-capture').classList.toggle('primary',quick);
  $('capture').classList.toggle('primary',!quick);
  if (quick && remaining < project.count) $('auto-capture').textContent = '남은 ' + remaining + '컷 연속 촬영';
@@ -655,6 +668,7 @@ async function startCamera() {
       if (stream === input && step === 'camera') interruptCapture();
     },{once:true});
     cameraStatus();
+    return true;
   } catch (error) {
     if (!stillCurrent()) return;
     stopCamera();
@@ -669,6 +683,20 @@ async function startCamera() {
       renderControls();
     } else if (cameraFailed) renderControls();
   }
+}
+
+async function openCaptureCamera() {
+  const beginSequence = simpleCaptureEnabled() && !replaceTarget && !isComplete(project);
+  const opened = await startCamera();
+  if (opened && beginSequence && step === 'camera' && !cameraInterrupted) await shoot(true);
+}
+
+async function beginSimpleCapture() {
+  if (!simpleCaptureEnabled() || !eventGroupNumber(eventSession) || busy || running || cameraConnecting) return;
+  const next = nextEmptyCut(project,active);
+  if (next < 0) { setStep('finish'); return; }
+  captureCut(next);
+  await openCaptureCamera();
 }
 let audio;
 function beep(){if(!settings.sound)return;try{audio=audio||new(window.AudioContext||window.webkitAudioContext)();audio.resume();const osc=audio.createOscillator(),gain=audio.createGain();osc.connect(gain);gain.connect(audio.destination);gain.gain.value=.035;osc.frequency.value=700;osc.start();osc.stop(audio.currentTime+.1);}catch{}}
@@ -863,7 +891,8 @@ async function shoot(auto = false) {
       step = 'camera';
     } else {
       stopCamera();
-      step = next < 0 ? 'finish' : personItems(cut()).length ? 'edit' : 'camera';
+      const simplePreview = simpleCaptureEnabled() && photographedProject(project).count > 0;
+      step = next < 0 || simplePreview ? 'finish' : personItems(cut()).length ? 'edit' : 'camera';
       if (step !== 'camera') { replaceTarget = null; sourceMode = 'append'; }
     }
     render();
@@ -942,7 +971,7 @@ on('processed-dialog','close',() => {
   $('processed-preview').width = $('processed-preview').height = 0;
 });
 window.addEventListener('pagehide',() => { if ($('processed-dialog').open) $('processed-dialog').close(); });
-on('start-camera','click',safe(startCamera));on('stop-camera','click',()=>stopCamera());on('switch-camera','click',safe(async()=>{facing=facing==='user'?'environment':'user';await startCamera();}));on('capture','click',safe(()=>shoot()));on('auto-capture','click',safe(()=>shoot(true)));on('stop-capture','click',()=>{if(!running)return;cancelEpoch++;resetSegmenter();setBusy(false);stopCamera();message('촬영을 중단했어요. 완성된 컷은 남겨 두었어요.');});
+on('start-camera','click',safe(openCaptureCamera));on('stop-camera','click',()=>stopCamera());on('switch-camera','click',safe(async()=>{facing=facing==='user'?'environment':'user';await startCamera();}));on('capture','click',safe(()=>shoot()));on('auto-capture','click',safe(()=>shoot(true)));on('stop-capture','click',()=>{if(!running)return;cancelEpoch++;resetSegmenter();setBusy(false);stopCamera();message('촬영을 중단했어요. 완성된 컷은 남겨 두었어요.');});
 function selectImports(files) {
   return new Promise(resolve => {
     const dialog = $('import-dialog');
@@ -1145,7 +1174,7 @@ async function importPhoto(file, index, options, onDecoded) {
 function finishImport(epoch, added) {
   if (epoch !== cancelEpoch) return;
   setBusy(false);
-  if (added) step = isComplete(project) ? 'finish' : 'edit';
+  if (added) step = simpleCaptureEnabled() || isComplete(project) ? 'finish' : 'edit';
   render();
   scrollToStage();
   if (importReport) $('import-result-panel').scrollIntoView({block:'nearest'});
@@ -1235,7 +1264,12 @@ on('go-camera','click',safe(async () => {
   captureCut(next >= 0 ? next : active);
   await startCamera();
 }));
-on('show-finish','click',()=>setStep('finish'));on('fill-missing','click',fillMissingCut);on('next-cut','click',continueProject);
+on('simple-start','click',safe(beginSimpleCapture));
+on('simple-edit','click',() => {
+  const index = project.cuts.slice(0,project.count).findIndex(current => personItems(current).length);
+  if (index >= 0) choosePhotoCut(index,{showActions:false});
+});
+on('show-finish','click',()=>setStep('finish'));on('fill-missing','click',safe(() => simpleCaptureEnabled() ? beginSimpleCapture() : fillMissingCut()));on('next-cut','click',continueProject);
 on('add-person', 'click', () => {
   if (personItems(cut()).length >= MAX_STICKERS) { openCutActions(active); return; }
   replaceTarget = null;
@@ -1756,7 +1790,10 @@ async function resetForNextGroup(keepStyle) {
   scrollToStage();
   if (eventSession && !eventGroupNumber(eventSession)) {
     message(eventSession.completed === eventGroupTotal(eventSession) ? '모든 모둠이 완료됐어요.' : '행사 현황에서 보류 모둠을 선택해 주세요.');
-  } else message('다음 모둠을 위한 준비가 끝났어요.');
+  } else {
+    if (simpleCaptureEnabled()) $('simple-start').focus({preventScroll:true});
+    message('다음 모둠을 위한 준비가 끝났어요.');
+  }
   initSegmenter().catch(() => {});
 }
 const rehearsal = {epoch:0,stream:null,background:null,source:null,step:0,pending:null};
@@ -2201,6 +2238,9 @@ function renderFinishControls() {
       : `${remaining}컷을 찍으면 저장할 수 있어요.`;
   $('fill-missing').hidden = complete;
   $('fill-missing').disabled = busy || running;
+  $('fill-missing').textContent = simpleCaptureEnabled() ? '남은 컷 촬영' : '비어 있는 컷 채우기';
+  $('simple-edit').hidden = !simpleCaptureEnabled() || !filled;
+  $('simple-edit').disabled = busy || running;
   $('export-options').hidden = !complete;
   $('export-alternatives').hidden = !filled;
   $('finish-print-actions').hidden = !filled;
@@ -2225,7 +2265,7 @@ function renderFinishControls() {
 function updateMobileAction() {
   let target = 'go-camera';
   if (step === 'camera') {
-    const shot = eventPreset?.quickCapture && !replaceTarget && !isComplete(project) ? 'auto-capture' : 'capture';
+    const shot = quickCaptureEnabled() && !replaceTarget && !isComplete(project) ? 'auto-capture' : 'capture';
     target = running ? 'stop-capture' : cameraFailed || cameraDelayed ? 'photo-browse' : stream && !cameraConnecting ? shot : 'start-camera';
   } else if (step === 'edit') {
     target = 'next-cut';
@@ -2352,7 +2392,9 @@ function restoreEventOptions(preset) {
   $('all-backgrounds').checked = preset.allBackgrounds ?? true;
   $('current-background-only').checked = !$('all-backgrounds').checked;
   $('keep-camera').checked = !!preset.keepCamera;
+  $('event-simple-capture').checked = preset.simpleCapture === true;
   $('event-quick').checked = !!preset.quickCapture;
+  $('event-quick').disabled = $('event-simple-capture').checked;
   $('event-reduce-motion').checked = !!preset.reduceMotion;
   renderPaperPreview();
 }
@@ -2362,9 +2404,11 @@ function currentEventPreset() {
     ...currentLessonPreset(),fits:project.cuts.map(current => current.fit),
     printPaper:$('print-paper').value,printCopies:$('print-copies').value,
     allBackgrounds:$('all-backgrounds').checked,keepCamera:$('keep-camera').checked,quickCapture:$('event-quick').checked,
-    reduceMotion:$('event-reduce-motion').checked
+    reduceMotion:$('event-reduce-motion').checked,simpleCapture:$('event-simple-capture').checked
   };
 }
+
+on('event-simple-capture','change',() => { $('event-quick').disabled = $('event-simple-capture').checked; });
 
 function updateEventView() {
   $('event-banner').hidden = !eventSession;
@@ -2373,9 +2417,10 @@ function updateEventView() {
   const total = eventGroupTotal(eventSession);
   const group = eventGroupNumber(eventSession);
   const stage = {background:'준비 중',camera:'촬영 중',edit:'꾸미기 중',finish:'저장·인쇄 확인'}[step];
+  const {partial,accepted} = eventCaptureSummary(eventSession);
   const current = group ? group + '모둠 · ' + (eventSession.retry ? '재촬영 · ' : '') + stage
-    : completed === total ? '행사 운영 완료' : '보류 모둠 대기 중';
-  const summary = total + '모둠 중 ' + completed + '모둠 완료';
+    : completed < total ? '보류 모둠 대기 중' : partial > accepted ? '일부 저장 결과 확인 필요' : '촬영 결과 정리 완료';
+  const summary = eventCaptureSummaryText(eventSession);
   $('event-name').textContent = title;
   $('event-open').textContent = eventSession.pinHash ? '교사 메뉴' : '행사 현황';
   const station = eventSession.station;
@@ -2398,19 +2443,30 @@ function updateEventView() {
   const held = eventSession.groups.filter(state => state === 'held').length;
   $('event-dialog-current').textContent = group
     ? current + (held ? ' · 보류 ' + held + '모둠' : '')
-    : held ? '보류한 모둠을 선택하면 촬영을 시작할 수 있어요.' : '등록한 모든 모둠이 완료됐어요.';
+    : held ? '보류한 모둠을 선택하면 촬영을 시작할 수 있어요.' : current;
 }
 
 function renderEventBoard() {
-  const partialOnly = $('event-board-filter').value === 'partial';
+  if (!eventSession) return;
+  const filter = $('event-board-filter').value;
+  const query = $('event-board-search').value;
+  const report = currentEventFileReport();
+  const plan = eventSession.stationPlan || [];
   const rows = eventSession.groups.flatMap((state,index) => {
     const group = index + 1;
-    if (state === 'unassigned') return [];
+    if (state === 'unassigned' || !matchesGroupNumber(group,query)) return [];
     const output = eventSession.outputs?.[group];
-    if (partialOnly && (!output || output.captured === output.target)) return [];
+    const check = report?.rows[index];
+    const partial = isPartialOutput(output);
+    const print = eventPrintLabel(eventSession,group);
+    const filters = {held:state === 'held',partial,retake:output?.partialReview === 'retake',
+      missing:!!check?.missing,reprint:print === '재출력 필요'};
+    if (filter !== 'all' && !filters[filter]) return [];
     const row = document.createElement('li');
     row.className = 'event-group-row';
     row.dataset.state = state;
+    row.dataset.groupNumber = group;
+    row.toggleAttribute('data-partial',partial);
     const name = document.createElement('strong');
     name.textContent = group + '모둠';
     const status = document.createElement('span');
@@ -2428,24 +2484,56 @@ function renderEventBoard() {
       button.setAttribute('aria-label',group + '모둠 ' + button.textContent);
       row.append(button);
     } else if (state === 'active') row.setAttribute('aria-current','true');
-    const print = eventPrintLabel(eventSession,group);
-    if (print) {
+    const owner = eventSession.station || plan.find(station => stationNumbers(station).includes(group));
+    if (print || owner) {
       const tag = document.createElement('span');
       tag.className = 'event-print-status';
-      tag.textContent = print;
+      tag.textContent = [owner && '담당 ' + owner.name,print,
+        state === 'done' && fileReportLabel(check || {},!!check),partialReviewLabel(output)].filter(Boolean).join(' · ');
       row.append(tag);
+    }
+    if ((partial && eventSession.retry !== group) || check?.missing) {
+      const actions = document.createElement('div');
+      actions.className = 'group-row-actions';
+      if (partial && eventSession.retry !== group) {
+        const decision = output.partialReview === 'accepted' ? 'open' : 'accepted';
+        const action = eventOperationButton(decision === 'open' ? '일부 확정 취소' : '이 일부 결과 확정',
+          () => reviewLocalPartial(group,decision));
+        action.dataset.partialReviewGroup = group;
+        actions.append(action);
+      }
+      if (check?.missing) actions.append(eventOperationButton('저장 파일 점검',() => $('event-report-open').click()));
+      row.append(actions);
     }
     return row;
   });
   $('event-board').replaceChildren(...rows);
   $('event-board-empty').hidden = !!rows.length;
+  $('event-board-empty').textContent = filter === 'missing' && !report
+    ? '마감 점검에서 파일을 선택하면 누락 모둠을 볼 수 있어요.' : '조건에 맞는 모둠이 없어요.';
   $('event-hold').hidden = !eventGroupNumber(eventSession) || !!eventSession.retry;
   $('event-retry-cancel').hidden = !eventSession.retry;
   $('station-assign-open').hidden = !!eventSession.station || !eventSession.round;
   $('event-station-merge').hidden = !!eventSession.station;
   $('event-backup-save').hidden = !eventSession.round;
   $('station-report-save').hidden = !eventSession.station;
+  $('station-collection-open').hidden = !eventSession.station;
   $('station-update-open').hidden = !eventSession.station?.id;
+}
+
+async function reviewLocalPartial(number,decision) {
+  if (!eventSession || eventWorking) return;
+  eventWorking = true;
+  syncEventBoardControls();
+  try {
+    eventSession = await reviewEventPartial(eventSession,number,decision);
+    updateEventView();
+    renderEventBoard();
+  } finally {
+    eventWorking = false;
+    syncEventBoardControls();
+    ($('event-board').querySelector('[data-partial-review-group="' + number + '"]') || $('event-board-search')).focus();
+  }
 }
 
 function syncEventBoardControls() {
@@ -2518,13 +2606,14 @@ on('event-form','submit',safe(async event => {
     eventPreset = preset;
     resetEventFileReport();
     $('event-board-filter').value = 'all';
+    $('event-board-search').value = '';
     $('teacher-dialog').close();
     $('event-pin-enabled').checked = false;
     $('event-pin-enabled').dispatchEvent(new Event('change'));
     status.hidden = true;
     syncClassroomMode();
     await resetForNextGroup(false);
-    $('event-open').focus({preventScroll:true});
+    if (!simpleCaptureEnabled()) $('event-open').focus({preventScroll:true});
   } catch (error) {
     status.textContent = error.message || '이 기기에 행사를 저장하지 못했어요.';
   } finally { eventWorking = button.disabled = false; }
@@ -2578,12 +2667,14 @@ on('event-unlock-form','submit',safe(async event => {
 on('event-hold','click',() => moveEventGroup('hold'));
 on('event-retry-cancel','click',() => moveEventGroup('cancel-retry'));
 on('event-board-filter','change',renderEventBoard);
+on('event-board-search','input',renderEventBoard);
 on('event-board','click',event => {
   const target = event.target.closest('button[data-group]');
   if (target) moveEventGroup(target.dataset.action,Number(target.dataset.group));
 });
 on('event-dialog','cancel',event => { if (eventWorking) event.preventDefault(); });
 on('event-report-dialog','cancel',event => { if (eventWorking) event.preventDefault(); });
+on('event-report-dialog','close',() => { if ($('event-dialog').open) renderEventBoard(); });
 
 function currentEventFileReport() {
   return eventReportFiles === null ? null : inspectEventFiles(eventSession,eventReportFiles.map(file => file.name),
@@ -2622,36 +2713,82 @@ async function saveBatchPdf(pdf,filename,files,pages) {
   downloadBlob(pdf,filename);
 }
 
-function openPrintHistory(state,{allowConfirm = false} = {}) {
+let batchOutcome = null;
+
+function updateBatchOutcomeStatus() {
+  const fields = [...$('batch-outcome-groups').querySelectorAll('input')];
+  const reprint = fields.filter(field => field.checked).map(field => Number(field.value));
+  $('batch-outcome-status').textContent = '인쇄 확인 ' + (fields.length - reprint.length) + '모둠 · 재출력 필요 ' + reprint.length + '모둠';
+  return reprint;
+}
+
+function openBatchOutcome(batch,candidates,state,save) {
+  if (!candidates.length) return;
+  batchOutcome = save;
+  $('batch-outcome-title').textContent = '묶음 ' + String(batch.number).padStart(2,'0') + ' 인쇄 결과';
+  const fieldset = $('batch-outcome-groups');
+  fieldset.querySelectorAll('label').forEach(label => label.remove());
+  for (const {number,copies} of candidates) {
+    const label = document.createElement('label');
+    label.className = 'check';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = number;
+    input.checked = state.reprint?.includes(number);
+    label.append(input,number + '모둠 ' + copies + '장');
+    fieldset.append(label);
+  }
+  updateBatchOutcomeStatus();
+  $('batch-outcome-dialog').showModal();
+}
+
+on('batch-outcome-groups','change',updateBatchOutcomeStatus);
+on('batch-outcome-dialog','cancel',event => { if ($('batch-outcome-submit').disabled) event.preventDefault(); });
+on('batch-outcome-dialog','close',() => { batchOutcome = null; });
+on('batch-outcome-form','submit',safe(async event => {
+  event.preventDefault();
+  if (!batchOutcome || $('batch-outcome-submit').disabled) return;
+  const reprint = updateBatchOutcomeStatus();
+  const fields = [...$('batch-outcome-dialog').querySelectorAll('button,input')];
+  for (const field of fields) field.disabled = true;
+  try {
+    await batchOutcome(reprint);
+    $('batch-outcome-dialog').close();
+    if ($('print-history-dialog').open) $('print-history-title').focus({preventScroll:true});
+  } catch (error) { $('batch-outcome-status').textContent = error.message; }
+  finally { for (const field of fields) field.disabled = false; }
+}));
+
+function openPrintHistory(state,{allowConfirm = false,notice = ''} = {}) {
   if (!state) return;
   const batches = state.printBatches || [];
-  $('print-history-status').textContent = batches.length ? batches.length + '개 묶음 · ' + state.title : '저장한 인쇄 PDF 묶음이 없어요.';
+  $('print-history-status').textContent = batches.length ? batches.length + '개 묶음 · ' + state.title + notice : '저장한 인쇄 PDF 묶음이 없어요.';
   const date = new Intl.DateTimeFormat('ko-KR',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Seoul'});
   $('print-history-rows').replaceChildren(...batches.slice().reverse().map(batch => {
     const row = document.createElement('li');
     const title = document.createElement('strong');
     title.textContent = '묶음 ' + String(batch.number).padStart(2,'0') + ' · ' + batch.pages + '쪽 · ' + date.format(new Date(batch.createdAt));
     const groups = document.createElement('span');
-    const remaining = [];
     groups.textContent = batch.groups.map(({number,copies}) => {
       const current = latestPrintBatch(state,number)?.number === batch.number;
       const label = current ? eventPrintLabel(state,number) : '이전 묶음';
-      if (current && label !== '인쇄 확인' && state.retry !== number) remaining.push(number);
       return number + '모둠 ' + copies + '장 (' + label + ')';
     }).join(' · ');
     row.append(title,groups);
-    if (allowConfirm && remaining.length) row.append(eventOperationButton('이 묶음의 미확인 모둠 선택',() => {
-      printConfirmSelection.clear();
-      remaining.forEach(number => printConfirmSelection.add(number));
-      $('print-history-dialog').close();
-      $('print-confirm-status').textContent = remaining.length + '모둠을 선택했어요.';
-      renderEventReport();
-      syncEventBoardControls();
-      $('print-confirm-save').focus();
+    const candidates = allowConfirm ? eventPrintBatchCandidates(state,batch.number) : [];
+    if (candidates.length) row.append(eventOperationButton('묶음 결과 기록',() => {
+      openBatchOutcome(batch,candidates,state,async reprint => {
+        eventSession = await recordEventPrintBatchOutcome(state,batch.number,reprint);
+        printConfirmSelection.clear();
+        renderEventBoard();
+        renderEventReport();
+        syncEventBoardControls();
+        openPrintHistory(eventSession,{allowConfirm:true,notice:' · 결과를 기록했어요.'});
+      });
     }));
     return row;
   }));
-  $('print-history-dialog').showModal();
+  if (!$('print-history-dialog').open) $('print-history-dialog').showModal();
 }
 on('event-print-history','click',() => openPrintHistory(eventSession,{allowConfirm:true}));
 on('recent-print-history','click',() => openPrintHistory(selectedRecentEvent()));
@@ -2844,8 +2981,9 @@ function renderRecentEvent() {
   $('recent-print-history').disabled = !selected?.printBatches?.length;
   $('recent-station-results').hidden = !combined;
   $('station-history-save').hidden = !selected?.station;
+  $('station-history-collection').hidden = !selected?.station;
   $('event-history-status').textContent = selected
-    ? eventGroupTotal(selected) + '모둠 중 ' + selected.completed + '모둠 완료 · 재출력 ' + selected.reprint.length + '모둠'
+    ? eventCaptureSummaryText(selected) + ' · 재출력 ' + selected.reprint.length + '모둠'
     : '종료한 행사 기록이 없어요.';
   const rows = selected ? selected.inspection?.rows || inspectEventFiles(selected,[]).rows : [];
   const historyMissing = $('event-history-missing');
@@ -2853,7 +2991,7 @@ function renderRecentEvent() {
   if (combined) {
     const view = stationPrintView(combined);
     const checked = combined.printing?.audit?.rows.filter(row => row.key === view.keys[row.number]);
-    historyMissing.textContent = '촬영대 합산 완료 ' + view.event.completed + '모둠 · 미완료 ' + view.pending.length + '모둠'
+    historyMissing.textContent = '촬영대 합산 · ' + eventCaptureSummaryText(view.event)
       + (checked?.length ? ' · 마지막 점검 파일 누락 ' + checked.filter(row => !row.files).length + '모둠' : ' · 합산 파일 미점검');
   } else {
     historyMissing.textContent = selected?.inspection
@@ -2915,7 +3053,7 @@ async function decodeEventSettings(source) {
     printPaper:['A4','A6','letter','photo-4x6'].includes(options.printPaper) ? options.printPaper : 'A4',
     printCopies:['1','2','4'].includes(options.printCopies) ? options.printCopies : '1',
     keepCamera:options.keepCamera === true,allBackgrounds:options.allBackgrounds !== false,
-    quickCapture:options.quickCapture === true,reduceMotion:options.reduceMotion === true
+    quickCapture:options.quickCapture === true,reduceMotion:options.reduceMotion === true,simpleCapture:options.simpleCapture === true
   };
   for (const background of saved.backgrounds) await inspectPhoto(background.blob);
   const newLogo = saved.logo ? await readPhoto(saved.logo) : null;
@@ -2928,6 +3066,7 @@ async function applyRunningEvent(state,saved) {
   applyLessonSnapshot(saved,saved.newLogo,{replaceBackgrounds:true});
   resetEventFileReport();
   $('event-board-filter').value = 'all';
+  $('event-board-search').value = '';
   $('teacher-dialog').close();
   syncClassroomMode();
   await resetForNextGroup(false);
@@ -3219,10 +3358,85 @@ function downloadStationResult(event) {
 on('station-report-save','click',() => downloadStationResult(eventSession));
 on('station-history-save','click',() => downloadStationResult(selectedRecentEvent()));
 
+let stationCollectionTarget = null;
+let stationCollectionPhotos = [];
+let stationCollectionEpoch = 0;
+
+function openStationCollection(state) {
+  if (!state?.station) return;
+  stationCollectionTarget = state;
+  stationCollectionPhotos = [];
+  stationCollectionEpoch++;
+  $('station-collection-status').textContent = state.station.name + ' · 회차 ' + state.round.code;
+  $('station-collection-rows').replaceChildren();
+  $('station-collection-choose').disabled = false;
+  $('station-collection-save').disabled = true;
+  $('station-collection-dialog').showModal();
+}
+
+on('station-collection-open','click',() => openStationCollection(eventSession));
+on('station-history-collection','click',() => openStationCollection(selectedRecentEvent()));
+on('station-collection-choose','click',() => $('station-collection-input').click());
+on('station-collection-dialog','close',() => {
+  stationCollectionEpoch++;
+  stationCollectionTarget = null;
+  stationCollectionPhotos = [];
+  $('station-collection-rows').replaceChildren();
+});
+on('station-collection-input','change',safe(async event => {
+  const files = [...event.target.files];
+  event.target.value = '';
+  if (!files.length || !stationCollectionTarget) return;
+  const epoch = ++stationCollectionEpoch;
+  const choose = $('station-collection-choose'), save = $('station-collection-save');
+  const status = $('station-collection-status');
+  stationCollectionPhotos = [];
+  choose.disabled = save.disabled = true;
+  try {
+    if (files.length > 99) throw Error('사진은 한 번에 99장까지 선택할 수 있어요.');
+    const {photos,issues} = await inspectStationCollectionPhotos(stationResult(stationCollectionTarget),files);
+    if (epoch !== stationCollectionEpoch) return;
+    stationCollectionPhotos = photos;
+    const rows = issues.map(({name,reason}) => [name,reason]);
+    rows.push(...photos.map(file => [file.name,'ZIP에 담을 사진']));
+    $('station-collection-rows').replaceChildren(...rows.map(([name,reason]) => {
+      const item = document.createElement('li');
+      const title = document.createElement('strong'), note = document.createElement('span');
+      title.textContent = name;
+      note.textContent = reason;
+      item.append(title,note);
+      return item;
+    }));
+    status.textContent = '담을 사진 ' + photos.length + '장 · 제외 ' + (files.length - photos.length) + '장';
+    save.disabled = !photos.length;
+  } catch (error) { if (epoch === stationCollectionEpoch) status.textContent = error.message; }
+  finally { if (epoch === stationCollectionEpoch) choose.disabled = false; }
+}));
+on('station-collection-save','click',safe(async () => {
+  const state = stationCollectionTarget;
+  if (!state || !stationCollectionPhotos.length) return;
+  const epoch = ++stationCollectionEpoch;
+  const choose = $('station-collection-choose'), save = $('station-collection-save');
+  const status = $('station-collection-status');
+  choose.disabled = save.disabled = true;
+  status.textContent = '촬영대 결과와 사진을 묶고 있어요.';
+  try {
+    if (state === eventSession && (await readEvent())?.event.revision !== state.revision) {
+      throw Error('다른 창에서 촬영대 기록이 바뀌었어요. 화면을 새로고침한 뒤 ZIP을 저장해 주세요.');
+    }
+    const archive = await createStationCollection(stationResult(state),stationCollectionPhotos);
+    if (epoch !== stationCollectionEpoch) return;
+    downloadBlob(archive,eventFilePrefix(state) + '_' + eventFilenamePart(state.station.name) + '_촬영대결과.zip');
+    status.textContent = '결과와 사진 ' + stationCollectionPhotos.length + '장이 든 ZIP 저장을 요청했어요.';
+  } catch (error) { if (epoch === stationCollectionEpoch) status.textContent = error.message; }
+  finally { if (epoch === stationCollectionEpoch) choose.disabled = save.disabled = false; }
+}));
+
 let mergedStations = null;
 let stationResultRounds = [];
 let stationPrintRound = null;
 let stationPrintFiles = null;
+let stationCollectionPrintPhotos = [];
 const stationPrintSelection = new Set();
 const stationPrintChoices = new Map();
 
@@ -3252,13 +3466,16 @@ function stationAuditRow(number,report) {
 
 function stationPrintRows(report) {
   const filter = $('station-print-filter').value;
+  const query = $('station-group-search').value;
   const labels = {waiting:'출력 대기',reprint:'재출력 필요',prepared:'PDF 준비',printed:'인쇄 확인'};
   const {event} = mergedStations;
   return event.groups.flatMap((group,index) => {
     const number = index + 1;
-    if (filter === 'all' || (filter === 'missing' ? group === 'done' && stationAuditRow(number,report)?.files === 0
-      : eventPrintLabel(event,number) === labels[filter])) return [number];
-    return [];
+    if (!matchesGroupNumber(number,query)) return [];
+    const output = event.outputs[number];
+    const matches = {all:true,held:group === 'held',partial:isPartialOutput(output),retake:output?.partialReview === 'retake',
+      missing:group === 'done' && stationAuditRow(number,report)?.files === 0};
+    return (matches[filter] ?? eventPrintLabel(event,number) === labels[filter]) ? [number] : [];
   });
 }
 
@@ -3269,13 +3486,20 @@ function stationPrintButtons(report) {
   $('station-print-history').disabled = !stationPrintRound?.printing?.batches?.length;
 }
 
-function renderStationResults(saved,notice = '') {
+function renderStationResults(saved,notice = '',filter) {
   if (saved?.event.id !== stationPrintRound?.event.id) {
     stationPrintFiles = null;
+    stationCollectionPrintPhotos = [];
     stationPrintSelection.clear();
     stationPrintChoices.clear();
     $('station-print-filter').value = 'all';
+    $('station-group-search').value = '';
     $('station-print-status').textContent = '';
+  }
+  if (filter) {
+    $('station-group-search').value = '';
+    $('station-print-filter').value = filter;
+    stationPrintSelection.clear();
   }
   stationPrintRound = saved;
   mergedStations = saved ? stationPrintView(saved) : null;
@@ -3286,11 +3510,12 @@ function renderStationResults(saved,notice = '') {
   rows.replaceChildren();
   if (!mergedStations) {
     status.textContent = '촬영대에서 저장한 결과 JSON을 가져오면 회차별로 보관돼요.';
+    $('station-group-empty').hidden = true;
     return;
   }
-  const {event,conflict,pending,stationCount} = mergedStations;
-  status.textContent = event.title + ' · ' + event.round.code + ' · ' + stationCount + '개 촬영대 · 완료 '
-    + event.completed + '모둠 · 미완료 ' + pending.length + '모둠 · 번호 중복 ' + conflict.length + '개' + notice;
+  const {event,conflict,stationCount} = mergedStations;
+  status.textContent = event.title + ' · ' + event.round.code + ' · ' + stationCount + '개 촬영대 · '
+    + eventCaptureSummaryText(event) + notice;
   const report = stationFileReport();
   const fileStatus = $('station-file-status');
   const audited = report || saved.printing?.audit;
@@ -3303,16 +3528,34 @@ function renderStationResults(saved,notice = '') {
       + (audited.skipped + (audited.pendingLegacy || 0)) + '개'
       + (!report ? ' · 인쇄하려면 PNG를 다시 선택해 주세요.' : '');
   } else fileStatus.textContent = '완료 모둠의 PNG를 선택하면 회차와 사진 버전을 확인해요.';
-  rows.replaceChildren(...stationPrintRows(report).map(number => {
+  const shown = stationPrintRows(report);
+  const empty = $('station-group-empty');
+  empty.hidden = !!shown.length;
+  empty.textContent = $('station-print-filter').value === 'missing' && !audited
+    ? '촬영 PNG를 선택하면 파일이 누락된 모둠을 볼 수 있어요.' : '조건에 맞는 모둠이 없어요.';
+  const owners = new Map();
+  const reportedOwners = new Map();
+  for (const station of [...saved.files.map(file => file.station),...(saved.plan || [])]) {
+    for (const number of stationNumbers(station)) owners.set(number,station.name);
+    reportedOwners.set(station.id || 'legacy:' + stationKey(station),station.name);
+  }
+  rows.replaceChildren(...shown.map(number => {
     const group = event.groups[number - 1];
     const row = document.createElement('li');
+    row.dataset.groupNumber = number;
     const name = document.createElement('strong');
     name.textContent = number + '모둠';
     const result = document.createElement('span');
     const colliding = conflict.find(entry => entry.number === number);
+    const ownerName = reportedOwners.get(mergedStations.sources[number]) || owners.get(number);
     result.textContent = colliding ? '번호 중복 · ' + colliding.stations.join(', ')
       : eventOutputLabel(event.outputs[number]) || eventGroupLabels[group];
     row.append(name,result);
+    if (ownerName && !colliding) {
+      const owner = document.createElement('span');
+      owner.textContent = '담당 ' + ownerName;
+      row.append(owner);
+    }
     const print = eventPrintLabel(event,number);
     if (print) {
       const label = document.createElement('span');
@@ -3333,6 +3576,33 @@ function renderStationResults(saved,notice = '') {
       selection.className = 'check';
       selection.append(check,'선택');
       row.append(files,selection);
+      const actions = document.createElement('div');
+      actions.className = 'group-row-actions';
+      const output = event.outputs[number];
+      if (isPartialOutput(output)) {
+        const detail = document.createElement('span');
+        detail.className = 'group-row-detail';
+        detail.textContent = partialReviewLabel(output);
+        if (output.partialReview === 'retake' && ownerName) {
+          detail.textContent += ' · ' + ownerName + ' 교사 메뉴에서 이 모둠을 다시 찍을 수 있어요.';
+        }
+        row.append(detail);
+        for (const [review,label] of [['accepted','이 일부 결과 확정'],['retake','재촬영 표시']]) {
+          const decision = output.partialReview === review ? 'open' : review;
+          const button = eventOperationButton(decision === 'open' ? label + ' 취소' : label,
+            () => updateMergedPartial(number,decision));
+          button.dataset.partialReview = review;
+          actions.append(button);
+        }
+      }
+      if (auditRow && !auditRow.files) actions.append(eventOperationButton('촬영 PNG 선택',() => $('station-print-choose').click()));
+      if (print === '재출력 필요' && auditRow?.png?.length) actions.append(eventOperationButton('이 모둠 PDF 열기',() => {
+        stationPrintSelection.clear();
+        stationPrintSelection.add(number);
+        renderStationResults(stationPrintRound);
+        $('station-print-create').click();
+      }));
+      if (actions.childElementCount) row.append(actions);
       if (auditRow?.png?.length > 1) {
         const pick = document.createElement('select');
         pick.className = 'report-print-choice';
@@ -3348,7 +3618,17 @@ function renderStationResults(saved,notice = '') {
   stationPrintButtons(report);
 }
 
-async function refreshStationResultRounds(id,notice) {
+async function updateMergedPartial(number,decision) {
+  const round = stationPrintRound;
+  if (!round || !mergedStations.keys[number]) return;
+  const next = await updateStationPrint(round,{groups:[{number,key:mergedStations.keys[number]}],partialReview:decision});
+  if (stationPrintRound !== round) return;
+  renderStationResults(next);
+  $('station-print-status').textContent = number + '모둠 · ' + partialReviewLabel(mergedStations.event.outputs[number]);
+  ($('station-merge-rows').querySelector('[data-group-number="' + number + '"] [data-partial-review]') || $('station-group-search')).focus();
+}
+
+async function refreshStationResultRounds(id,notice,filter) {
   stationResultRounds = await listStationResultRounds();
   if (eventSession) stationResultRounds = stationResultRounds.filter(saved => saved.event.id === eventSession.id);
   const select = $('station-merge-round');
@@ -3356,42 +3636,153 @@ async function refreshStationResultRounds(id,notice) {
     + ' · ' + event.round.code,event.id)));
   if (stationResultRounds.some(saved => saved.event.id === id)) select.value = id;
   $('station-merge-round-field').hidden = !stationResultRounds.length;
-  renderStationResults(stationResultRounds[select.selectedIndex],notice);
+  renderStationResults(stationResultRounds[select.selectedIndex],notice,filter);
 }
 
-async function openStationResults(id) {
-  await refreshStationResultRounds(id || eventSession?.id || $('station-merge-round').value);
-  $('station-merge-dialog').showModal();
+async function openStationResults(id,filter) {
+  const dialog = $('station-merge-dialog');
+  if (dialog.open) return;
+  dialog.showModal();
+  await refreshStationResultRounds(id || eventSession?.id || $('station-merge-round').value,'',filter);
 }
 on('station-merge-open','click',safe(() => openStationResults()));
 on('event-station-merge','click',safe(() => openStationResults()));
 on('recent-station-results','click',safe(() => openStationResults(selectedRecentEvent()?.id)));
 on('station-merge-round','change',event => renderStationResults(stationResultRounds[event.target.selectedIndex]));
 on('station-merge-choose','click',() => $('station-merge-input').click());
+
+let stationIntake = null;
+const intakeLabels = {ready:'반영 가능',other:'다른 회차',older:'이전 결과 · 건너뜀',same:'이미 반영된 결과',
+  duplicate:'중복 선택',conflict:'같은 버전의 다른 결과 · 확인 필요',invalid:'읽을 수 없는 파일'};
+
+function syncStationIntakeButtons() {
+  const applying = stationIntake?.phase === 'applying';
+  $('station-intake-apply').disabled = stationIntake?.phase !== 'ready' || !stationIntake.selected.size;
+  $('station-intake-round').disabled = applying;
+  for (const button of $('station-intake-dialog').querySelectorAll('[data-close]')) button.disabled = applying;
+  for (const control of $('station-intake-rows').querySelectorAll('input')) control.disabled = applying;
+}
+
+function renderStationIntake(selectedRoundId) {
+  const state = stationIntake;
+  const preview = previewStationIntake(state.entries,state.savedRounds,{activeEvent:state.activeEvent,selectedRoundId});
+  state.preview = preview;
+  const {rows,round,rounds} = preview;
+  const available = rows.filter(row => row.applicable);
+  state.selected = new Set(available.filter(row => !row.conflicts.length).map(({index}) => index));
+  const select = $('station-intake-round');
+  select.replaceChildren(...rounds.map(item => new Option(item.title + ' · ' + item.round.code,item.id)));
+  if (round) select.value = round.id;
+  $('station-intake-round-field').hidden = !!state.activeEvent || rounds.length < 2;
+  $('station-intake-status').textContent = (round ? round.title + ' · 회차 ' + round.round.code + ' · ' : '')
+    + (available.length ? '반영할 파일을 선택해 주세요.' : '반영할 수 있는 파일이 없어요.');
+  $('station-intake-rows').replaceChildren(...rows.map(row => {
+    const item = document.createElement('li');
+    const title = document.createElement('strong');
+    title.className = 'station-intake-file';
+    title.textContent = row.name;
+    item.append(title);
+    if (row.result) {
+      const {event,station} = row.result;
+      const source = document.createElement('p');
+      source.className = 'note station-intake-meta';
+      source.textContent = event.title + ' · ' + event.round.code + ' · ' + station.name;
+      item.append(source);
+    }
+    const status = document.createElement('p');
+    status.className = 'helper station-intake-meta';
+    status.textContent = intakeLabels[row.status];
+    if (row.error) status.textContent += ' · ' + row.error;
+    if (row.status === 'ready') status.textContent += row.changes.length
+      ? ' · 달라지는 모둠 ' + formatGroupRanges(row.changes) + '번' : ' · 모둠 상태 변경 없음';
+    if (row.conflicts?.length) status.textContent += ' · 배정 중복 가능 ' + formatGroupRanges(row.conflicts) + '번';
+    if (row.applicable && row.photos.length) status.textContent += ' · PNG ' + row.photos.length + '개 포함';
+    item.append(status);
+    if (row.applicable) {
+      const label = document.createElement('label');
+      const checkbox = document.createElement('input');
+      label.className = 'check station-intake-choice';
+      checkbox.type = 'checkbox';
+      checkbox.checked = state.selected.has(row.index);
+      checkbox.setAttribute('aria-label',row.name + ' 반영');
+      checkbox.addEventListener('change',() => {
+        if (checkbox.checked) state.selected.add(row.index);
+        else state.selected.delete(row.index);
+        syncStationIntakeButtons();
+      });
+      label.append(checkbox,row.status === 'ready' ? '이 파일 반영' : '이 파일의 PNG 반영');
+      item.append(label);
+    }
+    return item;
+  }));
+  syncStationIntakeButtons();
+}
+
 on('station-merge-input','change',safe(async event => {
   const files = [...event.target.files];
   event.target.value = '';
   if (!files.length || $('station-merge-choose').disabled) return;
-  const status = $('station-merge-status');
-  $('station-merge-choose').disabled = $('station-merge-save').disabled = $('station-merge-round').disabled = true;
+  const state = {phase:'reading',entries:[]};
+  stationIntake = state;
+  $('station-intake-round-field').hidden = true;
+  $('station-intake-status').textContent = '선택한 결과 파일을 확인하고 있어요.';
+  $('station-intake-rows').replaceChildren();
+  syncStationIntakeButtons();
+  $('station-intake-dialog').showModal();
   try {
     if (files.length > 99) throw Error('결과 파일은 한 번에 99개까지 가져올 수 있어요.');
-    const data = [];
-    for (const file of files) data.push(await readStationJson(file,1024 * 1024));
-    if (eventSession && data.some(item => item?.event?.id !== eventSession.id)) {
-      throw Error('진행 중인 행사와 같은 회차의 결과 파일을 선택해 주세요.');
+    for (const file of files) {
+      try {
+        const entry = await readStationCollection(file);
+        state.entries.push({name:file.name,...entry});
+      } catch (error) { state.entries.push({name:file.name,error:error.message}); }
+      if (stationIntake !== state) return;
     }
-    const result = await saveStationResults(data);
-    const before = result.previous.length ? mergeStationResults(result.previous,result.plan).event.groups : [];
-    const added = mergeStationResults(result.files,result.plan).event.groups.filter((state,index) => state === 'done' && before[index] !== 'done').length;
-    await refreshStationResultRounds(result.event.id,' · 새로 완료 ' + added + '모둠'
-      + (result.ignored ? ' · 기존 최신본 유지 ' + result.ignored + '개' : ''));
-  } catch (error) { status.textContent = error.message || '촬영대 결과를 합치지 못했어요.'; }
-  finally {
-    $('station-merge-choose').disabled = $('station-merge-round').disabled = false;
-    $('station-merge-save').disabled = !mergedStations;
+    state.savedRounds = await listStationResultRounds();
+    const active = eventSession && (await readEvent())?.event;
+    state.activeEvent = active?.id === eventSession?.id ? active : eventSession;
+    if (stationIntake !== state) return;
+    state.phase = 'ready';
+    renderStationIntake($('station-merge-round').value);
+  } catch (error) {
+    if (stationIntake === state) $('station-intake-status').textContent = error.message;
   }
 }));
+on('station-intake-round','change',event => renderStationIntake(event.target.value));
+on('station-intake-apply','click',safe(async () => {
+  const state = stationIntake;
+  if (state?.phase !== 'ready' || !state.selected.size) return;
+  const {rows,expectedRevision,plan} = state.preview;
+  const selected = rows.filter(row => state.selected.has(row.index));
+  state.phase = 'applying';
+  syncStationIntakeButtons();
+  $('station-intake-status').textContent = '선택한 결과를 반영하고 있어요.';
+  let result;
+  try {
+    result = await saveStationResults(selected.map(row => row.result),{expectedRevision,expectedPlan:plan});
+    const before = result.previous.length ? mergeStationResults(result.previous,result.plan).event.groups : [];
+    const added = mergeStationResults(result.files,result.plan).event.groups.filter((state,index) => state === 'done' && before[index] !== 'done').length;
+    await refreshStationResultRounds(result.event.id,' · 새로 저장 ' + added + '모둠'
+      + (result.ignored ? ' · 기존 최신본 유지 ' + result.ignored + '개' : ''));
+    const photos = selected.flatMap(row => row.photos);
+    if (photos.length) await acceptStationCollectionPhotos(photos);
+    $('station-intake-dialog').close();
+  } catch (error) {
+    if (result) {
+      $('station-intake-dialog').close();
+      message('결과는 반영했어요. 합산 화면이나 PNG를 확인해 주세요. ' + (error.message || ''));
+    } else {
+      state.phase = 'ready';
+      $('station-intake-status').textContent = error.message || '촬영대 결과를 합치지 못했어요.';
+      syncStationIntakeButtons();
+    }
+  }
+}));
+on('station-intake-dialog','cancel',event => {
+  if (stationIntake?.phase === 'applying') event.preventDefault();
+});
+on('station-intake-dialog','close',() => { stationIntake = null; });
+
 on('station-merge-save','click',() => {
   if (!mergedStations) return;
   const event = mergedStations.event;
@@ -3400,6 +3791,7 @@ on('station-merge-save','click',() => {
 
 function stationUnlockFiles() {
   stationPrintFiles = null;
+  stationCollectionPrintPhotos = [];
   stationPrintChoices.clear();
   stationPrintSelection.clear();
 }
@@ -3410,7 +3802,21 @@ on('station-print-choose','click',() => $('station-print-input').click());
 on('station-print-input','change',safe(async event => {
   const files = [...event.target.files];
   event.target.value = '';
-  if (!files.length || !mergedStations || $('station-print-choose').disabled) return;
+  if (!files.length) return;
+  await auditStationPrintPhotos(appendCollectionPhotos(files,stationCollectionPrintPhotos));
+}));
+
+async function acceptStationCollectionPhotos(photos) {
+  const previous = stationPrintFiles || [];
+  const files = appendCollectionPhotos(previous,photos);
+  const added = files.length - previous.length;
+  if (!added || !await auditStationPrintPhotos(files)) return 0;
+  stationCollectionPrintPhotos = appendCollectionPhotos(stationCollectionPrintPhotos,photos);
+  return added;
+}
+
+async function auditStationPrintPhotos(files) {
+  if (!files.length || !mergedStations || $('station-print-choose').disabled) return false;
   const round = stationPrintRound;
   const report = inspectEventFiles(mergedStations.event,files.map(file => file.name));
   const rows = report.rows.filter(row => row.group === 'done').map(({number,files,duplicates,older,newer}) =>
@@ -3419,18 +3825,24 @@ on('station-print-input','change',safe(async event => {
   choose.disabled = true;
   try {
     const next = await updateStationPrint(round,{audit:{rows,skipped:report.skipped + report.pendingLegacy}});
-    if (!$('station-merge-dialog').open || stationPrintRound !== round) return;
+    if (!$('station-merge-dialog').open || stationPrintRound !== round) return false;
     stationPrintFiles = files;
     stationPrintChoices.clear();
     renderStationResults(next);
     $('station-print-status').textContent = '';
-  } catch (error) { $('station-print-status').textContent = error.message; }
+    return true;
+  } catch (error) {
+    $('station-print-status').textContent = error.message;
+    return false;
+  }
   finally { choose.disabled = false; }
-}));
-on('station-print-filter','change',() => {
+}
+function refreshStationGroupFilters() {
   stationPrintSelection.clear();
   renderStationResults(stationPrintRound);
-});
+}
+on('station-print-filter','change',refreshStationGroupFilters);
+on('station-group-search','input',refreshStationGroupFilters);
 on('station-merge-rows','change',event => {
   const {stationPrintGroup,stationPrintChoice} = event.target.dataset;
   if (stationPrintGroup) {
@@ -3500,31 +3912,45 @@ on('station-print-create','click',safe(async () => {
   }});
 }));
 
-on('station-print-history','click',() => {
+function openStationPrintHistory(notice = '') {
+  const round = stationPrintRound;
+  const view = mergedStations;
   const batches = stationPrintRound?.printing?.batches || [];
-  $('print-history-status').textContent = '합산 인쇄 PDF ' + batches.length + '개 묶음 · ' + mergedStations.event.title;
+  $('print-history-status').textContent = '합산 인쇄 PDF ' + batches.length + '개 묶음 · ' + view.event.title + notice;
   $('print-history-rows').replaceChildren(...batches.slice().reverse().map(batch => {
     const row = document.createElement('li');
     const heading = document.createElement('strong');
     heading.textContent = '묶음 ' + String(batch.number).padStart(2,'0') + ' · ' + batch.pages + '쪽';
     const groups = document.createElement('span');
     groups.textContent = batch.groups.map(({number,key,copies}) => {
-      const current = mergedStations.keys[number] === key;
-      return number + '모둠 ' + copies + '장 (' + (current ? eventPrintLabel(mergedStations.event,number) : '이전 사진') + ')';
+      const current = view.keys[number] === key;
+      return number + '모둠 ' + copies + '장 (' + (current ? eventPrintLabel(view.event,number) : '이전 사진') + ')';
     }).join(' · ');
     row.append(heading,groups);
+    const candidates = stationPrintBatchCandidates(view,round.printing,batch.number);
+    if (candidates.length) row.append(eventOperationButton('묶음 결과 기록',() => {
+      openBatchOutcome(batch,candidates,view.event,async reprint => {
+        const next = await updateStationPrint(round,{batchOutcome:{number:batch.number,reprint}});
+        await refreshStationResultRounds(next.event.id);
+        openStationPrintHistory(' · 결과를 기록했어요.');
+      });
+    }));
     return row;
   }));
-  $('print-history-dialog').showModal();
-});
+  if (!$('print-history-dialog').open) $('print-history-dialog').showModal();
+}
+on('station-print-history','click',() => openStationPrintHistory());
 
 async function renderEventClose(status = '') {
   const state = eventSession;
   const combined = state.station ? null : await readStationResults(state.id);
   const report = combined && stationPrintView(combined);
-  $('event-close-progress').textContent = report
-    ? '촬영대 합산 완료 ' + report.event.completed + '모둠 · 미완료 ' + report.pending.length + '모둠'
-    : state.completed + '/' + eventGroupTotal(state) + '모둠 완료 · 종료 후 최근 행사 기록에서 확인할 수 있어요.';
+  const capture = report?.event || state;
+  const {partial,accepted} = eventCaptureSummary(capture);
+  $('event-close-progress').textContent = (report ? '촬영대 합산 · ' : '') + eventCaptureSummaryText(capture);
+  $('event-close-review').hidden = !partial;
+  $('event-close-review').dataset.combined = report ? 'yes' : 'no';
+  if (partial > accepted) $('event-close-progress').textContent += ' · 확인할 일부 저장 ' + (partial - accepted) + '모둠';
   if (state.retry) $('event-close-progress').textContent += ' · 재촬영 진행 중';
   if (isDirty()) $('event-close-progress').textContent += ' · 편집 중인 사진은 현재 화면에 남아요.';
   const checkpoint = state.backupCheckpoint;
@@ -3555,6 +3981,20 @@ on('event-end','click',safe(async () => {
   } finally { setEventCloseWorking(false); }
 }));
 on('event-close-dialog','cancel',event => { if (eventWorking) event.preventDefault(); });
+on('event-close-review','click',safe(async event => {
+  if (!eventSession || eventWorking) return;
+  $('event-close-dialog').close();
+  if ($('event-report-dialog').open) $('event-report-dialog').close();
+  if (event.currentTarget.dataset.combined === 'yes') {
+    await openStationResults(eventSession.id,'partial');
+    $('station-group-search').focus();
+  } else {
+    $('event-board-search').value = '';
+    $('event-board-filter').value = 'partial';
+    renderEventBoard();
+    $('event-board-search').focus();
+  }
+}));
 on('event-close-save','click',safe(async () => {
   if (!eventSession || eventWorking) return;
   setEventCloseWorking(true);
@@ -3593,6 +4033,7 @@ function renderClassroomProgress(filled, count) {
 function syncClassroomMode() {
   document.body.toggleAttribute('data-classroom-mode', classroomMode || !!eventSession);
   document.body.toggleAttribute('data-event-locked', !!eventSession?.pinHash);
+  document.body.toggleAttribute('data-event-simple', simpleCaptureEnabled());
   document.body.toggleAttribute('data-event-reduced-motion', !!eventPreset?.reduceMotion);
   document.body.toggleAttribute('data-event-idle', !!eventSession && !eventGroupNumber(eventSession));
   $('classroom-mode-label').hidden = !classroomMode || !!eventSession;

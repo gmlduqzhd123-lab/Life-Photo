@@ -1,5 +1,6 @@
-import {eventOutputVersion} from './event-mode.mjs?v=event-wrapup';
-import {mergeStationResults} from './event-stations.mjs?v=event-wrapup';
+import {eventOutputVersion} from './event-mode.mjs?v=event-review-queue';
+import {mergeStationResults} from './event-stations.mjs?v=event-review-queue';
+import {applyPartialReview,isPartialOutput,PARTIAL_REVIEWS} from './event-status.mjs?v=event-review-queue';
 
 const statusNames = ['printed','reprint','waiting'];
 
@@ -13,13 +14,17 @@ export function stationPrintKey(aggregate,number) {
 export function stationPrintView(round) {
   const merged = mergeStationResults(round.files,round.plan);
   const {event} = merged;
-  const {batches = [],decisions = {}} = round.printing || {};
+  const {batches = [],decisions = {},partialReviews = {}} = round.printing || {};
   const printed = new Set(event.printed), reprint = new Set(event.reprint), prepared = new Set(event.prepared);
+  const outputs = {...event.outputs};
   const keys = {};
   for (const [index,state] of event.groups.entries()) {
     if (state !== 'done') continue;
     const number = index + 1;
     const key = keys[number] = stationPrintKey(merged,number);
+    if (partialReviews[number]?.key === key && isPartialOutput(outputs[number])) {
+      outputs[number] = applyPartialReview(outputs[number],partialReviews[number].state);
+    }
     const decision = decisions[number];
     if (decision?.key === key) {
       printed.delete(number);
@@ -31,7 +36,7 @@ export function stationPrintView(round) {
   for (const batch of batches) for (const {number,key} of batch.groups) {
     if (keys[number] === key) prepared.add(number);
   }
-  return {...merged,event:{...event,printed:[...printed],reprint:[...reprint],prepared:[...prepared]},keys};
+  return {...merged,event:{...event,outputs,printed:[...printed],reprint:[...reprint],prepared:[...prepared]},keys};
 }
 
 export function checkStationPrintGroups(view,groups) {
@@ -43,9 +48,28 @@ export function checkStationPrintGroups(view,groups) {
   })) throw Error('최신 촬영 결과가 바뀌었어요. 모둠을 다시 확인해 주세요.');
 }
 
+export function stationPrintBatchCandidates(view,printing,batchNumber) {
+  const batches = printing?.batches || [];
+  const batch = batches.find(entry => entry.number === batchNumber);
+  return (batch?.groups || []).filter(({number,key}) =>
+    key === view.keys[number] && !view.event.printed.includes(number)
+    && !batches.some(entry => entry.number > batchNumber && entry.groups.some(group => group.number === number && group.key === key)));
+}
+
 export function changeStationPrint(round,operation) {
   const view = stationPrintView(round);
   const printing = round.printing || {};
+  if (operation.batchOutcome) {
+    const {number,reprint} = operation.batchOutcome;
+    const candidates = stationPrintBatchCandidates(view,printing,number);
+    const exceptions = new Set(reprint);
+    if (!candidates.length || [...exceptions].some(group => !candidates.some(candidate => candidate.number === group))) {
+      throw Error('이 묶음의 미확인 모둠을 다시 확인해 주세요.');
+    }
+    const decisions = {...printing.decisions};
+    for (const {number,key} of candidates) decisions[number] = {key,state:exceptions.has(number) ? 'reprint' : 'printed'};
+    return {...printing,decisions};
+  }
   if (operation.audit) {
     const {rows,skipped} = operation.audit;
     if (rows.length) checkStationPrintGroups(view,rows);
@@ -53,6 +77,14 @@ export function changeStationPrint(round,operation) {
   }
   const {groups,state,pages} = operation;
   checkStationPrintGroups(view,groups);
+  if (operation.partialReview) {
+    const partialReviews = {...printing.partialReviews};
+    for (const {number,key} of groups) {
+      applyPartialReview(view.event.outputs[number],operation.partialReview);
+      partialReviews[number] = {key,state:operation.partialReview};
+    }
+    return {...printing,partialReviews};
+  }
   if (pages) {
     const batches = printing.batches || [];
     const batch = {number:(batches.at(-1)?.number || 0) + 1,createdAt:new Date().toISOString(),pages,groups};
@@ -75,6 +107,11 @@ export function validateStationPrinting(data,total) {
   for (const [number,decision] of Object.entries(data.decisions || {})) {
     if (!validNumber(Number(number)) || !validKey(decision?.key) || !statusNames.includes(decision.state)) throw invalid();
     decisions[Number(number)] = {key:decision.key,state:decision.state};
+  }
+  const partialReviews = {};
+  for (const [number,review] of Object.entries(data.partialReviews || {})) {
+    if (!validNumber(Number(number)) || !validKey(review?.key) || ![...PARTIAL_REVIEWS,'open'].includes(review.state)) throw invalid();
+    partialReviews[Number(number)] = {key:review.key,state:review.state};
   }
   function cleanGroups(groups,values) {
     if (!Array.isArray(groups) || groups.length > total) throw invalid();
@@ -105,7 +142,7 @@ export function validateStationPrinting(data,total) {
     });
     audit = {rows,skipped:data.audit.skipped};
   }
-  return {decisions,batches,audit};
+  return {decisions,batches,audit,...(Object.keys(partialReviews).length ? {partialReviews} : {})};
 }
 
 export function selectStationBatch(numbers,limit) {

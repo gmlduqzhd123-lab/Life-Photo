@@ -1,3 +1,5 @@
+import {isPartialOutput,PARTIAL_REVIEWS} from './event-status.mjs?v=event-review-queue';
+
 const assignmentKind = 'life-photo-station';
 const resultKind = 'life-photo-station-result';
 const states = ['waiting','active','held','done'];
@@ -160,20 +162,28 @@ function readResult(data) {
     if (row?.number !== number || !states.includes(row.state)) throw Error('촬영대 결과의 모둠 번호를 확인해 주세요.');
     let output;
     if (row.output) {
-      const {captured,target,version} = row.output;
+      const {captured,target,version,partialReview} = row.output;
       if (row.state !== 'done' || ![2,3,4].includes(target)
         || !Number.isInteger(captured) || captured < 1 || captured > target
         || (version !== undefined && (!Number.isSafeInteger(version) || version < 0))) {
         throw Error('저장한 컷 수를 확인해 주세요.');
       }
-      output = {captured,target,...(version ? {version} : {})};
+      if (partialReview !== undefined && (!isPartialOutput(row.output) || !PARTIAL_REVIEWS.includes(partialReview))) {
+        throw Error('일부 저장 검토 기록을 확인해 주세요.');
+      }
+      output = {captured,target,...(version ? {version} : {}),...(partialReview ? {partialReview} : {})};
     }
     return {number,state:row.state,output,printed:row.printed === true,reprint:row.reprint === true,prepared:row.prepared === true};
   });
   return {kind:resultKind,version:data.version,event,station,rows,...(data.version === 2 ? {revision} : {})};
 }
 
-const stationKey = ({id,name,first,last}) => id || JSON.stringify([name,first,last]);
+export const stationKey = ({id,name,first,last}) => id || JSON.stringify([name,first,last]);
+
+export function compareStationResultVersion(left,right) {
+  return (left.station.generation || 0) - (right.station.generation || 0)
+    || (left.revision ?? -1) - (right.revision ?? -1);
+}
 
 export function sameEventRound(a,b) {
   return a.id === b.id && a.title === b.title && a.total === b.total
@@ -193,8 +203,7 @@ export function updateStationResults(previous,files) {
     const key = stationKey(item.station);
     const saved = results.get(key);
     if (saved) {
-      const order = (item.station.generation || 0) - (saved.station.generation || 0)
-        || (item.revision ?? -1) - (saved.revision ?? -1);
+      const order = compareStationResultVersion(item,saved);
       const identical = JSON.stringify(saved) === JSON.stringify(item);
       if (order < 0 || identical) { ignored++; continue; }
       if (!order && item.version === 2) throw Error(item.station.name + ' 촬영대에 같은 버전의 다른 결과가 있어요. 사용할 파일을 확인해 주세요.');

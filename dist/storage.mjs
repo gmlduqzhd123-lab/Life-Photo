@@ -1,6 +1,6 @@
-import {addPrintBatch,archiveEvent,changeEventGroup,confirmEventPrint,normalizeEvent} from './event-mode.mjs?v=event-wrapup';
-import {applyStationAssignment,previewStationTransfer,stationPlan,updateStationResults} from './event-stations.mjs?v=event-wrapup';
-import {changeStationPrint} from './station-print.mjs?v=event-wrapup';
+import {addPrintBatch,archiveEvent,changeEventGroup,confirmEventPrint,normalizeEvent,reviewEventOutput,settleEventPrintBatch} from './event-mode.mjs?v=event-review-queue';
+import {applyStationAssignment,previewStationTransfer,stationPlan,updateStationResults} from './event-stations.mjs?v=event-review-queue';
+import {changeStationPrint} from './station-print.mjs?v=event-review-queue';
 
 const DB = 'imagine-four-settings';
 const STORE = 'settings';
@@ -151,9 +151,25 @@ export function markEventPrinted(expected,numbers) {
   });
 }
 
+export function reviewEventPartial(expected,number,decision) {
+  return updateEvent(expected,(store,saved,result) => {
+    const event = reviewEventOutput(normalizeEvent(saved.event),number,decision);
+    store.put({...saved,event},ACTIVE_EVENT);
+    result(event);
+  });
+}
+
 export function saveEventPrintBatch(expected,numbers,pages) {
   return updateEvent(expected,(store,saved,result) => {
     const event = addPrintBatch(normalizeEvent(saved.event),numbers,pages,new Date().toISOString());
+    store.put({...saved,event},ACTIVE_EVENT);
+    result(event);
+  });
+}
+
+export function recordEventPrintBatchOutcome(expected,batchNumber,reprint) {
+  return updateEvent(expected,(store,saved,result) => {
+    const event = settleEventPrintBatch(normalizeEvent(saved.event),batchNumber,reprint);
     store.put({...saved,event},ACTIVE_EVENT);
     result(event);
   });
@@ -191,7 +207,7 @@ export async function listStationResultRounds() {
 
 export const readStationResults = id => readKey(STATION_RESULTS_PREFIX + id);
 
-export function saveStationResults(files) {
+export function saveStationResults(files,{expectedRevision,expectedPlan} = {}) {
   const incoming = updateStationResults([],files);
   const key = STATION_RESULTS_PREFIX + incoming.event.id;
   return accessStore('readwrite',(store,result,fail) => {
@@ -202,9 +218,13 @@ export function saveStationResults(files) {
         try {
           const round = request.result;
           const saved = round?.files || [];
-          const updated = updateStationResults(saved,files);
           const current = active.result?.event;
-          const plan = current?.id === updated.event.id && !current.station ? current.stationPlan || [] : round?.plan || [];
+          const plan = current?.id === incoming.event.id && !current.station ? current.stationPlan || [] : round?.plan || [];
+          if ((expectedRevision !== undefined && expectedRevision !== (round ? round.revision || 0 : null))
+            || (expectedPlan !== undefined && JSON.stringify(expectedPlan) !== JSON.stringify(plan))) {
+            throw Error('합산 기록이 바뀌었어요. 결과 파일을 다시 선택해 확인해 주세요.');
+          }
+          const updated = updateStationResults(saved,files);
           if (updated.updated) {
             store.put({...round,event:updated.event,files:updated.files,plan,revision:(round?.revision || 0) + 1},key);
           }

@@ -722,6 +722,15 @@ body[data-classroom-mode] .classroom-mode-label { white-space: nowrap; }
 body[data-event-idle] :is(.steps,[aria-label="현재 단계 빠른 실행"],#background-sidebar) { display: none; }
 body[data-event-idle] .workspace { display: block; }
 body[data-event-idle] .editor-panel > :not(#event-banner) { display: none; }
+body[data-event-simple] .workspace { grid-template-columns: minmax(0,1fr); }
+body[data-event-simple] :is(.steps,#background-sidebar,#mobile-background-slot,#event-student-prompt,#finish-frame-details) { display: none; }
+body[data-event-simple][data-stage="background"] .editor-panel > :not(#event-banner,#background-tools) { display: none; }
+body[data-event-simple][data-stage="background"] #background-tools { grid-template-columns: minmax(0,1fr); margin-block: 1.25rem; }
+body[data-event-simple][data-stage="background"] #mobile-action-bar { display: none; }
+#simple-capture-note { margin: 0 0 4px; }
+#simple-start { min-height: 60px; font-size: 1.2rem; }
+#simple-edit { margin-block: 8px; min-height: 44px; }
+body[data-event-simple][data-stage="camera"]:not([data-event-replacing]) :is(#camera-tools .camera-options,#switch-camera,#stop-camera,#main-cuts-slot) { display: none; }
 body[data-event-locked] .group-handoff [data-batch-open] { display: none; }
 body[data-event-locked] #event-current { font-size: 1.15rem; font-weight: 800; }
 body[data-event-locked] :is(#capture, #auto-capture, #capture-retake, #download, #download-partial, #new-group) { min-height: 44px; }
@@ -729,6 +738,7 @@ body[data-event-reduced-motion] :is(.editor-panel *, .mobile-action-bar *, dialo
 #event-student-prompt { margin: .4rem 0 0; color: var(--text, #30271e); font-size: 1rem; font-weight: 700; }
 .event-guidance-options { gap: .4rem 1rem; }
 #station-assign-rows :is(strong, button), #print-history-rows span { overflow-wrap: anywhere; min-width: 0; }
+#station-collection-rows strong { overflow-wrap: anywhere; min-width: 0; }
 .event-board {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
@@ -753,7 +763,13 @@ body[data-event-reduced-motion] :is(.editor-panel *, .mobile-action-bar *, dialo
 .event-group-status { color: var(--muted); font-size: .9rem; }
 .event-group-row[data-state="done"] .event-group-status { color: #356237; font-weight: 750; }
 .event-group-row[data-state="held"] .event-group-status { color: var(--clay); font-weight: 750; }
-.event-board-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.group-find { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .6rem; }
+.group-find .field { min-width: 0; margin-block: .35rem; }
+.group-find :is(input,select) { min-width: 0; width: 100%; }
+.group-row-detail, .group-row-actions { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+.group-row-detail { font-size: .9rem; color: var(--muted); }
+.group-row-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.event-group-row[data-partial] .event-group-status { color: var(--clay); }
 .event-print-status { grid-column: 1 / -1; font-size: .87rem; color: var(--blue); }
 #event-station-label { margin: 0; }
 #processed-preview {
@@ -793,8 +809,17 @@ body[data-event-reduced-motion] :is(.editor-panel *, .mobile-action-bar *, dialo
   border-top: 1px dashed var(--line);
 }
 .report-rows .check { min-height: 40px; margin: 0; }
+#station-intake-dialog[open] { display: flex; flex-direction: column; }
+#station-intake-dialog > :not(#station-intake-rows) { flex-shrink: 0; }
+#station-intake-rows { min-height: 0; overscroll-behavior-y: contain; }
+#station-intake-rows li { display: block; }
+.station-intake-file { display: block; overflow-wrap: anywhere; }
+.station-intake-meta { margin: 4px 0; }
+.station-intake-choice { padding-block: 4px; }
 .report-print-choice { grid-column: 1 / -1; min-width: 0; max-width: 100%; }
 .report-missing { color: var(--clay); font-weight: 750; }
+#batch-outcome-groups { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,112px),1fr)); gap: 4px 10px; min-width: 0; max-height: 40dvh; overflow: auto; border: 1px dashed var(--line); border-radius: 8px; }
+#batch-outcome-groups .check { min-height: 42px; margin: 0; }
 .station-print-controls { border-block: 1px dashed var(--line); padding-block: .65rem; }
 .station-print-controls h3 { margin: 0 0 .5rem; }
 .station-print-controls .button-row { margin-block: .4rem; }

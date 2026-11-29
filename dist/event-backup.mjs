@@ -1,5 +1,6 @@
-import {eventIdentity,readPinHash,sameEventRound,stationNumbers,stationPlan,stationScope,updateStationResults} from './event-stations.mjs?v=event-wrapup';
-import {validateStationPrinting} from './station-print.mjs?v=event-wrapup';
+import {eventIdentity,readPinHash,sameEventRound,stationNumbers,stationPlan,stationScope,updateStationResults} from './event-stations.mjs?v=event-review-queue';
+import {validateStationPrinting} from './station-print.mjs?v=event-review-queue';
+import {isPartialOutput,PARTIAL_REVIEWS} from './event-status.mjs?v=event-review-queue';
 
 const kind = 'life-photo-event-backup';
 const states = ['waiting','active','held','done'];
@@ -23,10 +24,11 @@ function readEventState(data) {
   const complete = number => assigned(number) && groups[number - 1] === 'done';
   const outputs = {};
   for (const [key,output] of Object.entries(data.outputs || {})) {
-    const {captured,target,version} = output || {};
+    const {captured,target,version,partialReview} = output || {};
     if (!complete(Number(key)) || ![2,3,4].includes(target) || !Number.isInteger(captured)
       || captured < 1 || captured > target || (version !== undefined && (!Number.isSafeInteger(version) || version < 0))) throw invalid();
-    outputs[Number(key)] = {captured,target,...(version === undefined ? {} : {version})};
+    if (partialReview !== undefined && (!isPartialOutput(output) || !PARTIAL_REVIEWS.includes(partialReview))) throw invalid();
+    outputs[Number(key)] = {captured,target,...(version === undefined ? {} : {version}),...(partialReview ? {partialReview} : {})};
   }
   const readGroups = (values,valid) => {
     if (values === undefined) return [];
