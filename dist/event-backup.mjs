@@ -1,4 +1,5 @@
-import {eventIdentity,readPinHash,sameEventRound,stationPlan,stationScope,updateStationResults} from './event-stations.mjs?v=event-operations';
+import {eventIdentity,readPinHash,sameEventRound,stationNumbers,stationPlan,stationScope,updateStationResults} from './event-stations.mjs?v=event-wrapup';
+import {validateStationPrinting} from './station-print.mjs?v=event-wrapup';
 
 const kind = 'life-photo-event-backup';
 const states = ['waiting','active','held','done'];
@@ -8,8 +9,8 @@ function readEventState(data) {
   const identity = eventIdentity(data);
   const {total} = identity;
   const station = data.station ? stationScope(data.station,total) : undefined;
-  const {first = 1,last = total} = station || {};
-  const assigned = number => Number.isInteger(number) && number >= first && number <= last;
+  const scope = station && new Set(stationNumbers(station));
+  const assigned = number => Number.isInteger(number) && number >= 1 && number <= total && (!scope || scope.has(number));
   if (!Array.isArray(data.groups) || data.groups.length !== total) throw invalid();
   const groups = data.groups.map((state,index) => {
     if (assigned(index + 1) ? !states.includes(state) : state !== 'unassigned') throw invalid();
@@ -22,10 +23,10 @@ function readEventState(data) {
   const complete = number => assigned(number) && groups[number - 1] === 'done';
   const outputs = {};
   for (const [key,output] of Object.entries(data.outputs || {})) {
-    const {captured,target} = output || {};
+    const {captured,target,version} = output || {};
     if (!complete(Number(key)) || ![2,3,4].includes(target) || !Number.isInteger(captured)
-      || captured < 1 || captured > target) throw invalid();
-    outputs[Number(key)] = {captured,target};
+      || captured < 1 || captured > target || (version !== undefined && (!Number.isSafeInteger(version) || version < 0))) throw invalid();
+    outputs[Number(key)] = {captured,target,...(version === undefined ? {} : {version})};
   }
   const readGroups = (values,valid) => {
     if (values === undefined) return [];
@@ -35,7 +36,9 @@ function readEventState(data) {
   const printed = readGroups(data.printed,complete);
   const reprint = readGroups(data.reprint,assigned);
   const retry = data.retry ?? null;
-  if (retry !== null && (!complete(retry) || !(outputs[retry]?.captured < outputs[retry]?.target))) throw invalid();
+  const retryVersion = data.retryVersion;
+  if (retry !== null && (!complete(retry) || (retryVersion !== undefined
+    && (!Number.isSafeInteger(retryVersion) || retryVersion <= (outputs[retry]?.version ?? 0))))) throw invalid();
   const plan = stationPlan(data.stationPlan || [],total).plan;
   if (station && plan.length) throw invalid();
 
@@ -59,6 +62,7 @@ function readEventState(data) {
     replacedAfterBatch[Number(key)] = value;
   }
   return {...identity,station,groups,current,completed,revision:data.revision,outputs,printed,reprint,retry,
+    ...(retry !== null && retryVersion !== undefined ? {retryVersion} : {}),
     stationPlan:plan,printBatches,replacedAfterBatch,pinHash:readPinHash(data.pinHash)};
 }
 
@@ -70,12 +74,13 @@ function readResults(files,event) {
   return results.files;
 }
 
-export function eventBackup(event,settings,files = []) {
+export function eventBackup(event,settings,files = [],printing,roundRevision) {
   const state = readEventState(event);
-  return {kind,version:1,event:state,settings,results:readResults(files,state)};
+  if (roundRevision !== undefined && (!Number.isSafeInteger(roundRevision) || roundRevision < 0)) throw invalid();
+  return {kind,version:1,event:state,settings,results:readResults(files,state),printing:validateStationPrinting(printing,state.total),roundRevision};
 }
 
 export function openEventBackup(data) {
   if (data?.kind !== kind || data.version !== 1) throw Error('상상네컷 행사 백업 파일을 선택해 주세요.');
-  return eventBackup(data.event,data.settings,data.results);
+  return eventBackup(data.event,data.settings,data.results,data.printing,data.roundRevision);
 }

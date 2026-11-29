@@ -11,31 +11,45 @@ export function eventGroupNumber(event) {
 }
 
 export function eventGroupTotal(event) {
-  return event.station ? event.station.last - event.station.first + 1 : event.total;
+  return event.station ? event.station.groups?.length ?? event.station.last - event.station.first + 1 : event.total;
 }
 
 export function canRetryGroup(event,group) {
-  const output = event.outputs?.[group];
-  return !event.retry && event.groups[group - 1] === 'done' && output?.captured < output?.target;
+  return !event.retry && Number.isInteger(group) && event.groups[group - 1] === 'done';
+}
+
+export function eventOutputVersion(output) {
+  return output?.version ?? 0;
+}
+
+export function eventOutputRoute(event,number) {
+  const station = event.station;
+  return event.fileRoutes?.[number] ?? station?.routes?.find(route => route.number === number && route.owner === station.id)?.step ?? 0;
+}
+
+function retryOutputVersion(event) {
+  return event.retryVersion ?? Math.max(event.revision,eventOutputVersion(event.outputs?.[event.retry]) + 1);
 }
 
 export function changeEventGroup(event, action, group, output) {
   event = normalizeEvent(event);
   const {groups:previous,current,revision,retry} = event;
   if (retry) {
-    if (action === 'cancel-retry') return {...event,retry:null,revision:revision + 1};
+    if (action === 'cancel-retry') return {...event,retry:null,retryVersion:undefined,revision:revision + 1};
     if (action !== 'complete') throw Error('재촬영을 마치거나 취소해 주세요.');
+    const previousOutput = event.outputs?.[retry];
     if (!output || !validOutput(output) || output.captured !== output.target
-      || output.target !== event.outputs[retry].target) throw Error('모든 컷을 채운 뒤 재촬영 결과를 확정해 주세요.');
-    const outputs = {...event.outputs,[retry]:{captured:output.captured,target:output.target}};
-    return {...event,retry:null,outputs,revision:revision + 1,
+      || (previousOutput && output.target !== previousOutput.target)) throw Error('모든 컷을 채운 뒤 재촬영 결과를 확정해 주세요.');
+    const outputs = {...event.outputs,[retry]:{captured:output.captured,target:output.target,version:retryOutputVersion(event)}};
+    return {...event,retry:null,retryVersion:undefined,outputs,revision:revision + 1,
       printed:(event.printed || []).filter(number => number !== retry),
       reprint:(event.reprint || []).filter(number => number !== retry),
       replacedAfterBatch:{...event.replacedAfterBatch,[retry]:event.printBatches?.at(-1)?.number || 0}};
   }
   if (action === 'retry') {
-    if (!canRetryGroup(event,group)) throw Error('일부 저장한 모둠을 골라 주세요.');
-    return {...event,retry:group,revision:revision + 1};
+    if (!canRetryGroup(event,group)) throw Error('저장을 마친 모둠을 골라 주세요.');
+    const retryVersion = Math.max(revision,eventOutputVersion(event.outputs?.[group])) + 1;
+    return {...event,retry:group,retryVersion,revision:retryVersion};
   }
   const groups = previous.slice();
   let outputs = event.outputs;
@@ -125,7 +139,10 @@ export function eventFilePrefix(event) {
 export function eventFilename(event, variation, extension) {
   const group = eventGroupNumber(event);
   if (!group) return null;
-  return [eventFilePrefix(event), String(group).padStart(2,'0') + '모둠', variation].filter(Boolean).join('_') + '.' + extension;
+  const route = eventOutputRoute(event,group);
+  const version = event.retry ? retryOutputVersion(event) : eventOutputVersion(event.outputs?.[group]);
+  return [eventFilePrefix(event),String(group).padStart(2,'0') + '모둠',route ? 'r' + route : '',version ? 'v' + version : '',variation]
+    .filter(Boolean).join('_') + '.' + extension;
 }
 
 export function archiveEvent(current,report,closedAt) {
@@ -136,7 +153,8 @@ export function archiveEvent(current,report,closedAt) {
     const number = index + 1;
     const output = event.outputs?.[number];
     if (groups[index] === 'done' && output && validOutput(output)) {
-      outputs[number] = {captured:output.captured,target:output.target};
+      const version = eventOutputVersion(output);
+      outputs[number] = {captured:output.captured,target:output.target,...(version ? {version} : {})};
     }
   }
   const round = event.round ? {date:event.round.date,code:event.round.code} : undefined;
@@ -149,6 +167,7 @@ export function archiveEvent(current,report,closedAt) {
       const checked = report.rows.find(row => row.number === number);
       const files = checked?.files || 0;
       return {number,group,files,duplicates:checked?.duplicates || 0,missing:group === 'done' && !files,
+        older:checked?.older || 0,newer:checked?.newer || 0,
         reprint:reprint.includes(number),output:outputs[number],printStatus:eventPrintLabel(event,number)};
     })} : null;
   return {id,title,total,completed,groups:[...groups],round,station,reprint,printed,outputs,closedAt,inspection,

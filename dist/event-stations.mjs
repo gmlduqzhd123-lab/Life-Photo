@@ -1,6 +1,7 @@
 const assignmentKind = 'life-photo-station';
 const resultKind = 'life-photo-station-result';
 const states = ['waiting','active','held','done'];
+const stationId = value => typeof value === 'string' && /^[0-9a-f-]{20,40}$/i.test(value);
 
 export function eventIdentity(event) {
   const {id,title,total,round} = event || {};
@@ -22,28 +23,68 @@ export function stationScope(station,total) {
   }
   const scope = {name:name.trim().normalize('NFC'),first,last};
   if (station.id !== undefined) {
-    if (typeof station.id !== 'string' || !/^[0-9a-f-]{20,40}$/i.test(station.id)
+    if (!stationId(station.id)
       || !Number.isSafeInteger(station.generation) || station.generation < 1) {
       throw Error('촬영대 배정 식별자를 확인해 주세요.');
     }
     Object.assign(scope,{id:station.id,generation:station.generation});
   }
+  if (station.groups !== undefined) {
+    if (!scope.id || !Array.isArray(station.groups) || station.groups.length > total
+      || new Set(station.groups).size !== station.groups.length
+      || station.groups.some(number => !Number.isInteger(number) || number < first || number > last)) {
+      throw Error('촬영대 담당 모둠 목록을 확인해 주세요.');
+    }
+    scope.groups = [...station.groups].sort((a,b) => a - b);
+  }
+  if (station.routes !== undefined) {
+    if (!scope.id || !Array.isArray(station.routes) || station.routes.length > total
+      || station.routes.some(route => !Number.isInteger(route?.number) || route.number < 1 || route.number > total
+        || !stationId(route.owner) || !Number.isSafeInteger(route.step) || route.step < 1)
+      || new Set(station.routes.map(route => route.number)).size !== station.routes.length) {
+      throw Error('촬영대 이관 기록을 확인해 주세요.');
+    }
+    scope.routes = station.routes.map(({number,owner,step}) => ({number,owner,step})).sort((a,b) => a.number - b.number);
+  }
   return scope;
+}
+
+export function stationNumbers(station) {
+  return station.groups || Array.from({length:station.last - station.first + 1},(_,index) => station.first + index);
+}
+
+function latestRoutes(stations) {
+  const latest = new Map();
+  for (const station of stations) for (const {number,owner,step} of station.routes || []) {
+    const current = latest.get(number);
+    if (!current || current.step < step) latest.set(number,{step,owners:new Set([owner])});
+    else if (current.step === step) current.owners.add(owner);
+  }
+  return latest;
+}
+
+function ownsStationRow(station,number,route) {
+  return !route || (route.owners.has(station.id) && station.routes?.some(item =>
+    item.number === number && item.owner === station.id && item.step === route.step));
 }
 
 export function stationPlan(entries,total) {
   if (!Array.isArray(entries) || entries.length > total) throw Error('촬영대 배정 수를 확인해 주세요.');
   const plan = entries.map(entry => stationScope(entry,total));
-  const taken = new Set(), names = new Set(), ids = new Set();
-  for (const {name,first,last,id} of plan) {
+  const taken = new Map(), names = new Set(), ids = new Set();
+  for (const station of plan) {
+    const {name,id} = station;
     const normalized = name.toLocaleLowerCase('ko');
     if (names.has(normalized) || !id || ids.has(id)) throw Error('촬영대 이름은 서로 다르게 지정해 주세요.');
     names.add(normalized);
     ids.add(id);
-    for (let number = first; number <= last; number++) {
+    for (const number of stationNumbers(station)) {
       if (taken.has(number)) throw Error(number + '모둠의 촬영대 배정이 겹쳐요.');
-      taken.add(number);
+      taken.set(number,id);
     }
+  }
+  for (const [number,{owners}] of latestRoutes(plan)) {
+    if (owners.size !== 1 || !owners.has(taken.get(number))) throw Error(number + '모둠의 이관 배정을 확인해 주세요.');
   }
   const missing = Array.from({length:total},(_,index) => index + 1).filter(number => !taken.has(number));
   return {plan:plan.sort((a,b) => a.first - b.first),missing};
@@ -66,17 +107,37 @@ export function openStationAssignment(data) {
   if (data?.kind !== assignmentKind || ![1,2].includes(data.version)) throw Error('촬영대 배정 파일을 골라 주세요.');
   const event = eventIdentity(data.event);
   const station = stationScope(data.station,event.total);
-  const groups = Array.from({length:event.total},(_,index) => index+1 === station.first ? 'active'
-    : index+1 > station.first && index+1 <= station.last ? 'waiting' : 'unassigned');
-  return {event:{...event,station,groups,completed:0,current:station.first,revision:0,
+  const assigned = new Set(stationNumbers(station));
+  const current = stationNumbers(station)[0] ?? null;
+  const groups = Array.from({length:event.total},(_,index) => index+1 === current ? 'active'
+    : assigned.has(index+1) ? 'waiting' : 'unassigned');
+  return {event:{...event,station,groups,completed:0,current,revision:0,
     pinHash:data.version === 2 ? readPinHash(data.pinHash) : undefined},settings:data.settings};
+}
+
+export function applyStationAssignment(current,incoming) {
+  if (!current.station?.id || current.station.id !== incoming.station?.id
+    || !current.round || !sameEventRound(current,incoming)) {
+    throw Error('이 기기에서 운영하는 회차와 촬영대의 배정 파일을 선택해 주세요.');
+  }
+  if (incoming.station.generation <= current.station.generation) throw Error('현재보다 새로운 배정 파일을 선택해 주세요.');
+  const assigned = new Set(stationNumbers(incoming.station));
+  if (current.groups.some((state,index) => state === 'done' && !assigned.has(index + 1))) {
+    throw Error('완료한 모둠이 변경 범위에 있어요. 촬영대 결과를 저장해 운영 담당자에게 전달해 주세요.');
+  }
+  const groups = current.groups.map((state,index) => assigned.has(index+1)
+    ? state === 'unassigned' ? 'waiting' : state : 'unassigned');
+  const number = groups.indexOf('active') + 1 || groups.indexOf('waiting') + 1 || null;
+  if (number) groups[number-1] = 'active';
+  return {...current,station:incoming.station,pinHash:incoming.pinHash,groups,current:number,revision:current.revision + 1,
+    reprint:current.reprint?.filter(group => assigned.has(group))};
 }
 
 export function stationResult(event) {
   const identity = eventIdentity(event);
   const station = stationScope(event.station,identity.total);
   const rows = [];
-  for (let number = station.first; number <= station.last; number++) {
+  for (const number of stationNumbers(station)) {
     const state = event.groups[number-1];
     const output = event.outputs?.[number];
     const marker = event.replacedAfterBatch?.[number] || 0;
@@ -92,16 +153,20 @@ function readResult(data) {
   const station = stationScope(data.station,event.total);
   const revision = data.version === 1 ? -1 : data.revision;
   if (!Number.isSafeInteger(revision) || revision < (data.version === 1 ? -1 : 0)) throw Error('촬영대 결과 버전을 확인해 주세요.');
-  if (!Array.isArray(data.rows) || data.rows.length !== station.last - station.first + 1) throw Error('촬영대 모둠 범위가 달라요.');
+  const assigned = stationNumbers(station);
+  if (!Array.isArray(data.rows) || data.rows.length !== assigned.length) throw Error('촬영대 모둠 범위가 달라요.');
   const rows = data.rows.map((row,index) => {
-    const number = station.first + index;
+    const number = assigned[index];
     if (row?.number !== number || !states.includes(row.state)) throw Error('촬영대 결과의 모둠 번호를 확인해 주세요.');
     let output;
     if (row.output) {
-      const {captured,target} = row.output;
+      const {captured,target,version} = row.output;
       if (row.state !== 'done' || ![2,3,4].includes(target)
-        || !Number.isInteger(captured) || captured < 1 || captured > target) throw Error('저장한 컷 수를 확인해 주세요.');
-      output = {captured,target};
+        || !Number.isInteger(captured) || captured < 1 || captured > target
+        || (version !== undefined && (!Number.isSafeInteger(version) || version < 0))) {
+        throw Error('저장한 컷 수를 확인해 주세요.');
+      }
+      output = {captured,target,...(version ? {version} : {})};
     }
     return {number,state:row.state,output,printed:row.printed === true,reprint:row.reprint === true,prepared:row.prepared === true};
   });
@@ -141,16 +206,48 @@ export function updateStationResults(previous,files) {
   return {event,files:[...results.values()],updated,ignored};
 }
 
-export function mergeStationResults(files) {
+export function previewStationTransfer(entries,files,sourceId,targetId,total) {
+  const {plan} = stationPlan(entries,total);
+  const source = plan.find(station => station.id === sourceId);
+  const target = plan.find(station => station.id === targetId);
+  if (!source || !target || sourceId === targetId) throw Error('서로 다른 촬영대를 선택해 주세요.');
+  const snapshot = files.find(file => file.station.id === source.id);
+  const previous = latestRoutes(plan);
+  const saved = new Set(snapshot?.rows.filter(row => row.state === 'done' && ownsStationRow(snapshot.station,row.number,
+    previous.get(row.number))).map(row => row.number));
+  const complete = stationNumbers(source).filter(number => saved.has(number));
+  const moving = stationNumbers(source).filter(number => !saved.has(number));
+  if (!moving.length) return {plan,complete,moving,hasResult:!!snapshot};
+  const step = Math.max(0,...Array.from(previous.values(),route => route.step)) + 1;
+  const transferring = new Set(moving);
+  const routes = moving.map(number => ({number,owner:targetId,step}));
+  const updated = plan.map(station => {
+    if (station.id !== sourceId && station.id !== targetId) return station;
+    const groups = (station.id === sourceId ? complete : [...stationNumbers(station),...moving]).sort((a,b) => a - b);
+    return {...station,groups,generation:station.generation + 1,
+      first:groups[0] ?? station.first,last:groups.at(-1) ?? station.last,
+      routes:[...(station.routes || []).filter(route => !transferring.has(route.number)),...routes]};
+  });
+  return {plan:stationPlan(updated,total).plan,complete,moving,hasResult:!!snapshot};
+}
+
+export function mergeStationResults(files,plan = []) {
   const {event,files:results} = updateStationResults([],files);
   const assigned = Array.from({length:event.total},() => []);
-  for (const {station,rows} of results) for (const row of rows) assigned[row.number-1].push({...row,station:station.name});
-  const outputs = {}, printed = [], reprint = [], prepared = [];
-  const conflict = [], pending = [];
+  const routes = latestRoutes([...results.map(result => result.station),...plan]);
+  const names = new Map([...results.map(result => result.station),...plan].map(station => [station.id,station.name]));
+  for (const {station,rows} of results) for (const row of rows) {
+    if (ownsStationRow(station,row.number,routes.get(row.number))) assigned[row.number-1].push({...row,station:station.name,
+      source:station.id || 'legacy:' + stationKey(station)});
+  }
+  const outputs = {}, fileRoutes = {}, printed = [], reprint = [], prepared = [];
+  const conflict = [], pending = [], sources = {};
   const groups = assigned.map((entries,index) => {
     const number = index + 1;
-    if (entries.length > 1) {
-      conflict.push({number,stations:entries.map(entry => entry.station)});
+    const owners = routes.get(number)?.owners;
+    if (entries.length > 1 || owners?.size > 1) {
+      conflict.push({number,stations:owners?.size > 1 ? [...owners].map(owner => names.get(owner) || '이전 촬영대')
+        : entries.map(entry => entry.station)});
       return 'conflict';
     }
     const entry = entries[0];
@@ -159,11 +256,13 @@ export function mergeStationResults(files) {
       return entry?.state || 'waiting';
     }
     if (entry.output) outputs[number] = entry.output;
+    if (routes.has(number)) fileRoutes[number] = routes.get(number).step;
+    sources[number] = entry.source;
     if (entry.reprint) reprint.push(number);
     else if (entry.printed) printed.push(number);
     if (entry.prepared) prepared.push(number);
     return 'done';
   });
-  return {event:{...event,groups,outputs,printed,reprint,prepared,completed:groups.filter(state => state === 'done').length},
-    conflict,pending,stationCount:results.length};
+  return {event:{...event,groups,outputs,fileRoutes,printed,reprint,prepared,completed:groups.filter(state => state === 'done').length},
+    conflict,pending,stationCount:results.length,sources};
 }

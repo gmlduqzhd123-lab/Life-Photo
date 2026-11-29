@@ -2,7 +2,7 @@ import {getPrintLayout} from './core.mjs?v=event-workflow';
 import {createImagePdf,fitPrintImage,printTrimLines} from './print-pdf.mjs?v=event-workflow';
 
 const pngSignature = [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82];
-const fileLimit = 30;
+export const batchPrintFileLimit = 30;
 const maxFileBytes = 32 * 1024 * 1024;
 
 export function pngPrintDimensions(bytes) {
@@ -65,6 +65,7 @@ export function setupBatchPrint({downloadBlob,filename,savePdf}) {
   let working = false;
   let epoch = 0;
   let filenameForDialog;
+  let saveForDialog;
 
   function refreshPreview() {
     const {paper,pages,count} = planBatchPrint(files,$('per-page').value,$('margin').value);
@@ -173,8 +174,8 @@ export function setupBatchPrint({downloadBlob,filename,savePdf}) {
     const issues = [];
     for (const blob of selected) {
       if (token !== epoch) return;
-      if (files.length >= fileLimit) {
-        issues.push('한 번에 ' + fileLimit + '개까지 추가할 수 있어요.');
+      if (files.length >= batchPrintFileLimit) {
+        issues.push('한 번에 ' + batchPrintFileLimit + '개까지 추가할 수 있어요.');
         break;
       }
       if (files.some(file => file.blob.name === blob.name && file.blob.size === blob.size
@@ -196,9 +197,11 @@ export function setupBatchPrint({downloadBlob,filename,savePdf}) {
     renderFiles();
   }
 
-  function openBatchPrint(initial = []) {
+  function openBatchPrint(initial = [],context = {}) {
     if (dialog.open) return;
     filenameForDialog = filename();
+    saveForDialog = context.savePdf || savePdf;
+    $('choose').hidden = !!context.fixedFiles;
     dialog.showModal();
     return addFiles(initial);
   }
@@ -222,7 +225,7 @@ export function setupBatchPrint({downloadBlob,filename,savePdf}) {
         if (token !== epoch) return;
       }
       const pdf = createImagePdf(images,plan.pages,plan.paper,{trim});
-      if (savePdf) await savePdf(pdf,filenameForDialog,selected,plan.pages.length);
+      if (saveForDialog) await saveForDialog(pdf,filenameForDialog,selected,plan.pages.length);
       else downloadBlob(pdf,filenameForDialog);
       $('status').textContent = plan.pages.length + '쪽 PDF 저장을 요청했어요. 저장된 파일을 인쇄해 주세요.';
     } catch (error) {
@@ -236,6 +239,7 @@ export function setupBatchPrint({downloadBlob,filename,savePdf}) {
     epoch += 1;
     for (const file of files) URL.revokeObjectURL(file.url);
     files.length = 0;
+    saveForDialog = null;
     page = 0;
     $('status').textContent = '';
     setWorking(false);

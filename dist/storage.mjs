@@ -1,5 +1,6 @@
-import {addPrintBatch,archiveEvent,changeEventGroup,confirmEventPrint,normalizeEvent} from './event-mode.mjs?v=event-operations';
-import {stationPlan,updateStationResults} from './event-stations.mjs?v=event-operations';
+import {addPrintBatch,archiveEvent,changeEventGroup,confirmEventPrint,normalizeEvent} from './event-mode.mjs?v=event-wrapup';
+import {applyStationAssignment,previewStationTransfer,stationPlan,updateStationResults} from './event-stations.mjs?v=event-wrapup';
+import {changeStationPrint} from './station-print.mjs?v=event-wrapup';
 
 const DB = 'imagine-four-settings';
 const STORE = 'settings';
@@ -106,7 +107,7 @@ function updateEvent(expected, apply) {
         fail(Error('다른 창에서 행사 진행이 바뀌었어요. 현재 사진을 저장한 뒤 화면을 새로고침해 주세요.'));
         return;
       }
-      try { apply(store,saved,result); }
+      try { apply(store,saved,result,fail); }
       catch (error) { fail(error); }
     };
   });
@@ -115,6 +116,14 @@ function updateEvent(expected, apply) {
 export function advanceEvent(expected, action = 'complete', group, output) {
   return updateEvent(expected,(store,saved,result) => {
     const event = changeEventGroup(saved.event, action, group, output);
+    store.put({...saved,event},ACTIVE_EVENT);
+    result(event);
+  });
+}
+
+export function applyActiveStationAssignment(expected,incoming) {
+  return updateEvent(expected,(store,saved,result) => {
+    const event = applyStationAssignment(normalizeEvent(saved.event),incoming);
     store.put({...saved,event},ACTIVE_EVENT);
     result(event);
   });
@@ -150,13 +159,26 @@ export function saveEventPrintBatch(expected,numbers,pages) {
   });
 }
 
-export function setStationPlan(expected,entries) {
-  return updateEvent(expected,(store,saved,result) => {
+export function setStationPlan(expected,entries,transfer) {
+  return updateEvent(expected,(store,saved,result,fail) => {
     const {event:current} = saved;
-    const {plan} = stationPlan(entries,current.total);
-    const event = {...current,stationPlan:plan,revision:current.revision + 1};
-    store.put({...saved,event},ACTIVE_EVENT);
-    result(event);
+    const key = STATION_RESULTS_PREFIX + current.id;
+    const request = store.get(key);
+    request.onsuccess = () => {
+      try {
+        const round = request.result;
+        let {plan} = stationPlan(entries,current.total);
+        if (transfer) {
+          const latest = previewStationTransfer(current.stationPlan || [],round?.files || [],transfer.sourceId,transfer.targetId,current.total);
+          if (latest.moving.join(',') !== transfer.moving.join(',')) throw Error('완료한 모둠이 바뀌었어요. 이관할 번호를 다시 확인해 주세요.');
+          plan = latest.plan;
+        }
+        const event = {...current,stationPlan:plan,revision:current.revision + 1};
+        store.put({...saved,event},ACTIVE_EVENT);
+        if (round) store.put({...round,plan,revision:(round.revision || 0) + 1},key);
+        result(event);
+      } catch (error) { fail(error); }
+    };
   });
 }
 
@@ -173,19 +195,61 @@ export function saveStationResults(files) {
   const incoming = updateStationResults([],files);
   const key = STATION_RESULTS_PREFIX + incoming.event.id;
   return accessStore('readwrite',(store,result,fail) => {
+    const active = store.get(ACTIVE_EVENT);
+    active.onsuccess = () => {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        try {
+          const round = request.result;
+          const saved = round?.files || [];
+          const updated = updateStationResults(saved,files);
+          const current = active.result?.event;
+          const plan = current?.id === updated.event.id && !current.station ? current.stationPlan || [] : round?.plan || [];
+          if (updated.updated) {
+            store.put({...round,event:updated.event,files:updated.files,plan,revision:(round?.revision || 0) + 1},key);
+          }
+          result({...updated,plan,previous:saved});
+        } catch (error) { fail(error); }
+      };
+    };
+  });
+}
+
+export function updateStationPrint(expected,operation) {
+  const key = STATION_RESULTS_PREFIX + expected.event.id;
+  return accessStore('readwrite',(store,result,fail) => {
     const request = store.get(key);
     request.onsuccess = () => {
       try {
-        const saved = request.result?.files || [];
-        const updated = updateStationResults(saved,files);
-        store.put({event:updated.event,files:updated.files},key);
-        result({...updated,previous:saved});
+        const round = request.result;
+        if (!round || (round.revision || 0) !== (expected.revision || 0)) {
+          throw Error('다른 창에서 합산 기록이 바뀌었어요. 화면을 닫고 다시 열어 주세요.');
+        }
+        const next = {...round,printing:changeStationPrint(round,operation),revision:(round.revision || 0) + 1};
+        store.put(next,key);
+        result(next);
       } catch (error) { fail(error); }
     };
   });
 }
 
-export function restoreEventBackup(event,preset,backgrounds,logo,files) {
+export function recordEventBackup(expected,roundRevision,at) {
+  return updateEvent(expected,(store,saved,result,fail) => {
+    const request = store.get(STATION_RESULTS_PREFIX + expected.id);
+    request.onsuccess = () => {
+      const currentRevision = request.result?.revision || 0;
+      if (currentRevision !== roundRevision) {
+        fail(Error('합산 기록이 바뀌었어요. 최신 백업을 다시 저장해 주세요.'));
+        return;
+      }
+      const event = {...saved.event,backupCheckpoint:{at,eventRevision:expected.revision,roundRevision}};
+      store.put({...saved,event},ACTIVE_EVENT);
+      result(event);
+    };
+  });
+}
+
+export function restoreEventBackup(event,preset,backgrounds,logo,files,printing,backupRoundRevision) {
   const data = {...snapshot(preset,backgrounds,logo),event};
   const key = STATION_RESULTS_PREFIX + event.id;
   return accessStore('readwrite',(store,result,fail) => {
@@ -195,13 +259,22 @@ export function restoreEventBackup(event,preset,backgrounds,logo,files) {
       fail(Error('진행 중인 행사를 백업하고 종료한 뒤 복원해 주세요.'));
     };
     active.onsuccess = () => {
-      if (!files.length) { result(event); return; }
       const request = store.get(key);
       request.onsuccess = () => {
         try {
-          const updated = updateStationResults(request.result?.files || [],files);
-          store.put({event:updated.event,files:updated.files},key);
-          result(event);
+          const round = request.result;
+          const localRevision = round?.revision || 0;
+          const preferLocal = !!round && (backupRoundRevision === undefined || localRevision >= backupRoundRevision);
+          const plan = preferLocal && round.plan ? round.plan : event.stationPlan || round?.plan || [];
+          const restored = !event.station && plan !== event.stationPlan ? {...event,stationPlan:plan} : event;
+          if (restored !== event) store.put({...data,event:restored},ACTIVE_EVENT);
+          if (files.length) {
+            const updated = updateStationResults(round?.files || [],files);
+            store.put({...round,event:updated.event,files:updated.files,plan,
+              printing:preferLocal ? round.printing ?? printing : printing ?? round?.printing,
+              revision:Math.max(localRevision + 1,backupRoundRevision || 0)},key);
+          }
+          result(restored);
         } catch (error) { fail(error); }
       };
     };

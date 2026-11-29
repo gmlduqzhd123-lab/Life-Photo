@@ -1,5 +1,5 @@
 import {BACKGROUND_FILTERS,BUILT_IN_BACKGROUNDS,listBackgrounds,searchBackgrounds} from './background-catalog.mjs?v=mobile-ux';
-import {canRetryGroup,changeEventGroup,eventGroupNumber,eventGroupTotal,eventFilename,eventFilenamePart,eventFilePrefix,eventOutputLabel,eventPrintLabel,eventRound,latestPrintBatch} from './event-mode.mjs?v=event-operations';
+import {canRetryGroup,changeEventGroup,eventGroupNumber,eventGroupTotal,eventFilename,eventFilenamePart,eventFilePrefix,eventOutputLabel,eventPrintLabel,eventRound,latestPrintBatch} from './event-mode.mjs?v=event-wrapup';
 import {normalizeAdjustment} from './photo-adjust.mjs';
 import {createPrintPdf} from './print-pdf.mjs?v=event-workflow';
 import {paintStroke} from './brush.mjs';
@@ -7,11 +7,12 @@ import {CUT_W,CUT_H,MISSIONS,uid,clamp,newProject,personItems,addItem,arrangePeo
 import {drawCut,renderProject,loadImage,makeDecoration,forgetImage,drawPaperPreview,cover} from './render.mjs?v=event-workflow';
 import {readPhoto,inspectPhoto,makeCutout,canvasBlob} from './image-tools.mjs?v=event-workflow';
 import {initSegmenter,segmentPhoto,resetSegmenter,setStatusListener} from './segment-client.mjs';
-import {readSaved,saveSettings,clearSaved,listLessons,getLesson,saveLesson,deleteLesson,readClassroom,clearClassroom,saveClassroom,readEvent,startEvent,advanceEvent,setEventReprint,markEventPrinted,finishEvent,readRecentEvents,setStationPlan,listStationResultRounds,readStationResults,saveStationResults,saveEventPrintBatch,restoreEventBackup} from './storage.mjs?v=event-operations';
-import {suggestedPlacement,inspectEventFiles,eventReportCsv,eventGroupLabels,cameraCrop,cameraGuideBox} from './studio-flow.mjs?v=event-operations';
-import {mergeStationResults,openStationAssignment,stationAssignment,stationResult,stationPlan} from './event-stations.mjs?v=event-operations';
-import {eventBackup,openEventBackup} from './event-backup.mjs?v=event-operations';
-import {setupBatchPrint} from './batch-print.mjs?v=event-operations';
+import {readSaved,saveSettings,clearSaved,listLessons,getLesson,saveLesson,deleteLesson,readClassroom,clearClassroom,saveClassroom,readEvent,startEvent,advanceEvent,setEventReprint,markEventPrinted,finishEvent,readRecentEvents,setStationPlan,listStationResultRounds,readStationResults,saveStationResults,saveEventPrintBatch,restoreEventBackup,updateStationPrint,recordEventBackup,applyActiveStationAssignment} from './storage.mjs?v=event-wrapup';
+import {suggestedPlacement,inspectEventFiles,eventReportCsv,eventGroupLabels,cameraCrop,cameraGuideBox} from './studio-flow.mjs?v=event-wrapup';
+import {applyStationAssignment,mergeStationResults,openStationAssignment,previewStationTransfer,stationAssignment,stationNumbers,stationPlan,stationResult} from './event-stations.mjs?v=event-wrapup';
+import {eventBackup,openEventBackup} from './event-backup.mjs?v=event-wrapup';
+import {batchPrintFileLimit,setupBatchPrint} from './batch-print.mjs?v=event-wrapup';
+import {selectStationBatch,stationPrintView} from './station-print.mjs?v=event-wrapup';
 import {EVENT_TEMPLATES,builtInEventPreset} from './event-templates.mjs?v=event-workflow';
 
 const $=id=>document.getElementById(id),on=(id,event,fn)=>$(id).addEventListener(event,fn);
@@ -41,6 +42,7 @@ let eventReportFiles = null;
 const eventPrintChoices = new Map();
 const printConfirmSelection = new Set();
 let recentEvents = [];
+let recentResultRounds = [];
 let templateWorking = false;
 let importReport = null;
 let pendingImportRetry = null;
@@ -52,7 +54,7 @@ let cameraConnecting = false;
 let cameraDelayed = false;
 let cameraWaitTimer;
 let previewRevision = 0;
-const OFFLINE_VERSION='imagine-four-offline-v21';let favorites=new Set();try{favorites=new Set(JSON.parse(localStorage.getItem('booth-favorite-backgrounds')||'[]'));}catch{}
+const OFFLINE_VERSION='imagine-four-offline-v22';let favorites=new Set();try{favorites=new Set(JSON.parse(localStorage.getItem('booth-favorite-backgrounds')||'[]'));}catch{}
 const cut=()=>project.cuts[active],item=()=>cut().items.find(x=>x.id===selected),currentAsset=()=>item()&&assets.get(item().assetId);
 function message(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5500);}
 function safe(fn){return async(...args)=>{try{await fn(...args);}catch(e){if(e.name!=='AbortError')message(e.message||'다시 시도해 주세요.');}};}
@@ -1388,6 +1390,16 @@ function outputRequestLabel(entry) {
   return entry.partial ? '찍은 ' + entry.count + '컷 PNG' : '고화질 PNG';
 }
 
+function currentOutputRequest() {
+  return exportIsCurrent(requestedExport) ? requestedExport : null;
+}
+
+function outputFeedback(entry) {
+  if (entry.delivery === 'share') return '기기의 공유 기능에 사진을 전달했어요.';
+  if (entry.delivery === 'print') return '인쇄 창을 열었어요. 인쇄물을 확인해 주세요.';
+  return outputRequestLabel(entry) + ' 저장을 요청했어요. 기기에서 파일을 확인해 주세요.';
+}
+
 function datedPngName(variant = '') {
   const date = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Seoul'}).format(new Date());
   return ['상상네컷',date,Date.now().toString(36).slice(-5),variant].filter(Boolean).join('_') + '.png';
@@ -1422,7 +1434,7 @@ function requestPngDownload() {
   requestedExport = info;
   exportFailure = null;
   $('export-dialog-status').textContent = '저장을 요청했어요. 기기에서 파일을 확인해 주세요.';
-  renderFinishControls();
+  renderControls();
 }
 
 function showExportImage() {
@@ -1466,6 +1478,7 @@ async function exportPng({small = false, view = false, partial = false} = {}) {
       exportFailure = {...snapshot,message:small
         ? '작은 PNG를 만들지 못했어요. 다시 시도하거나 인쇄용 PDF를 저장해 주세요.'
         : '고화질 PNG를 만들지 못했어요. 작은 PNG로 저장해 보세요.'};
+      $('finish-more').open = true;
       $('export-alternatives').open = true;
     }
   } finally {
@@ -1479,6 +1492,7 @@ on('print-photo','click',safe(async () => {
   const output = photographedProject(project);
   if (busy || running || !output.count) return;
   const epoch = cancelEpoch;
+  const snapshot = outputSnapshot(output,{type:'pdf',delivery:'print'});
   const paper = getPrintLayout($('print-paper').value,$('print-copies').value);
   stopCamera();
   setBusy(true,'인쇄할 사진을 준비하고 있어요');
@@ -1509,6 +1523,10 @@ on('print-photo','click',safe(async () => {
     setBusy(false);
     window.addEventListener('afterprint',clearPrint,{once:true});
     window.print();
+    if (epoch === cancelEpoch && exportIsCurrent(snapshot)) {
+      requestedExport = snapshot;
+      exportFailure = null;
+    }
   } catch {
     clearPrint();
     if (epoch === cancelEpoch) message('인쇄를 준비하지 못했어요. PDF 저장으로 다시 시도해 주세요.');
@@ -1551,14 +1569,19 @@ on('download-pdf','click',exportPdf);
 on('download','click',()=>exportPng());
 on('download-partial','click',()=>exportPng({partial:true}));
 on('download-small','click',()=>exportPng({small:true,partial:!isComplete(project)}));
-on('share-prepare','click',()=>exportPng({view:true}));
+on('share-prepare','click',()=>exportPng({view:true,partial:!isComplete(project)}));
 on('export-share-file','click',async () => {
   if (!exportIsCurrent(preparedExport)) return;
+  const {file,...snapshot} = preparedExport;
   const button = $('export-share-file');
   button.disabled = true;
   try {
-    await navigator.share({files:[preparedExport.file]});
+    await navigator.share({files:[file]});
+    if (!exportIsCurrent(snapshot)) return;
+    requestedExport = {...snapshot,delivery:'share'};
+    exportFailure = null;
     $('export-dialog-status').textContent = '기기의 공유 기능에 사진을 전달했어요.';
+    renderControls();
   } catch (error) {
     $('export-dialog-status').textContent = error.name === 'AbortError' ? '공유를 취소했어요.'
       : '공유 창을 열지 못했어요. PNG 저장으로 계속할 수 있어요.';
@@ -1594,10 +1617,13 @@ const openBatchPrint = setupBatchPrint({downloadBlob, filename:() => (eventSessi
   ? eventFilePrefix(eventSession) : '상상네컷') + '_모아인쇄_A4.pdf',savePdf:saveBatchPdf});
 
 function syncHandoff() {
+  const requested = currentOutputRequest();
+  $('handoff-verification').hidden = !!requested;
+  $('handoff-output-tools').hidden = !!requested;
   for (const id of ['handoff-save','handoff-small','handoff-pdf','handoff-checked']) $(id).disabled = busy || eventWorking;
   $('handoff-keep-style').disabled = busy;
   $('handoff-discard').disabled = busy;
-  $('handoff-next').disabled = busy || eventWorking || !$('handoff-checked').checked || (!!eventSession?.retry && !isComplete(project));
+  $('handoff-next').disabled = busy || eventWorking || (!requested && !$('handoff-checked').checked) || (!!eventSession?.retry && !isComplete(project));
   for (const button of $('handoff-dialog').querySelectorAll('[data-close]')) button.disabled = eventWorking;
 }
 
@@ -1609,8 +1635,9 @@ async function handoffOutput(type) {
   const saved = type === 'pdf' ? await exportPdf() : await exportPng({partial,small:type === 'small'});
   if (!saved && type !== 'pdf') $('handoff-small').hidden = false;
   $('handoff-status').textContent = saved
-    ? outputRequestLabel(requestedExport) + ' 저장을 요청했어요. 기기에서 파일을 열어 확인해 주세요.'
+    ? outputFeedback(requestedExport)
     : exportFailure?.message || '파일을 만들지 못했어요. 다시 시도해 주세요.';
+  syncHandoff();
 }
 on('handoff-save','click',()=>handoffOutput('png'));
 on('handoff-small','click',()=>handoffOutput('small'));
@@ -1629,16 +1656,18 @@ on('new-group', 'click', safe(async () => {
     $('handoff-event-note').hidden = !eventSession;
     const retry = eventSession?.retry;
     const finalGroup = eventSession && eventSession.completed === eventGroupTotal(eventSession) - 1;
-    $('handoff-event-note').textContent = retry && partial ? '모든 컷을 채운 뒤 재촬영 결과를 확정해 주세요.'
+    const requested = currentOutputRequest();
+    $('handoff-event-note').textContent = retry ? (partial ? '모든 컷을 채운 뒤 재촬영 결과를 확정해 주세요.'
+      : '새 사진을 저장하고 확인하면 기존 결과를 교체해요.')
       : eventOutputLabel({captured:count,target:project.count}) + '로 기록돼요.';
     $('handoff-title').textContent = eventSession ? group + '모둠 사진을 확인했나요?' : nextLabel + ' 전에 사진을 확인해 주세요';
     $('handoff-next').textContent = retry ? '재촬영 결과 확정' : finalGroup ? '행사 완료' : eventSession && !changeEventGroup(eventSession,'complete').current
-      ? '완료하고 보류 모둠 보기' : nextLabel;
+      ? '완료하고 보류 모둠 보기' : eventSession || classroomMode ? '확인하고 다음 모둠' : nextLabel;
     $('handoff-discard').hidden = !partial || !!eventSession;
     $('handoff-save').textContent = partial ? '찍은 ' + count + '컷만 저장' : '사진 저장';
     $('handoff-small').hidden = !exportIsCurrent(exportFailure) || exportFailure.type !== 'png';
-    $('handoff-status').textContent = exportIsCurrent(requestedExport)
-      ? outputRequestLabel(requestedExport) + ' 저장을 요청했어요. 기기에서 파일을 확인해 주세요.' : partial
+    $('handoff-status').textContent = requested
+      ? outputFeedback(requested) : partial
         ? '찍은 ' + count + '컷을 PNG로 저장할 수 있어요.' : '사진을 저장하거나 인쇄한 뒤 확인해 주세요.';
     syncHandoff();
     $('handoff-dialog').showModal();
@@ -1650,11 +1679,11 @@ on('new-group', 'click', safe(async () => {
 }));
 
 on('handoff-next', 'click', safe(async () => {
-  if (busy || eventWorking || !$('handoff-checked').checked) return;
+  const requested = currentOutputRequest();
+  if (busy || eventWorking || (!requested && !$('handoff-checked').checked)) return;
   if (eventSession) {
     const captured = photographedProject(project).count;
     if (!eventGroupNumber(eventSession) || !captured || (eventSession.retry && !isComplete(project))) return;
-    const requestedGroupWasSaved = exportIsCurrent(requestedExport);
     eventWorking = true;
     syncHandoff();
     try {
@@ -1670,8 +1699,7 @@ on('handoff-next', 'click', safe(async () => {
     syncClassroomMode();
     await resetForNextGroup(false);
     const next = eventGroupNumber(eventSession);
-    message((requestedGroupWasSaved ? '사진 저장을 요청했어요.' : '촬영 기록을 남겼어요.')
-      + (next ? ' 다음은 ' + next + '모둠이에요.' : ''));
+    message('촬영 기록을 남겼어요.' + (next ? ' 다음은 ' + next + '모둠이에요.' : ''));
     if (!eventGroupNumber(eventSession)) {
       $('event-open').focus({preventScroll:true});
       if (!eventSession.pinHash && eventSession.completed < eventSession.total) $('event-open').click();
@@ -1703,6 +1731,9 @@ async function resetForNextGroup(keepStyle) {
   requestedExport = null;
   exportFailure = null;
   $('export-alternatives').open = false;
+  $('finish-more').open = false;
+  $('finish-print-details').open = false;
+  $('finish-frame-details').open = false;
   forgetImportReport();
   history.clear();
   assets.clear();
@@ -1728,38 +1759,72 @@ async function resetForNextGroup(keepStyle) {
   } else message('다음 모둠을 위한 준비가 끝났어요.');
   initSegmenter().catch(() => {});
 }
-let rehearsalEpoch = 0;
-let rehearsalStream = null;
-let rehearsalBackground;
+const rehearsal = {epoch:0,stream:null,background:null,source:null,step:0,pending:null};
 
 function stopRehearsalCamera() {
-  if (rehearsalStream) rehearsalStream.getTracks().forEach(track => track.stop());
-  rehearsalStream = null;
+  rehearsal.stream?.getTracks().forEach(track => track.stop());
+  rehearsal.stream = null;
   $('rehearsal-video').srcObject = null;
-  $('rehearsal-video').hidden = $('rehearsal-take').hidden = true;
 }
 
-function resetRehearsal() {
-  rehearsalEpoch++;
-  stopRehearsalCamera();
-  $('rehearsal-input-tools').hidden = false;
-  $('rehearsal-camera').hidden = false;
-  $('rehearsal-camera').disabled = $('rehearsal-browse').disabled = false;
-  $('rehearsal-output-tools').hidden = true;
-  const result = $('rehearsal-result');
-  const paper = $('rehearsal-print');
-  result.hidden = paper.hidden = true;
-  result.width = result.height = paper.width = paper.height = 0;
-  $('rehearsal-status').textContent = '시험용 카메라를 켜거나 사진을 불러와 주세요.';
+function renderRehearsal() {
+  const {step,pending,stream,source} = rehearsal;
+  const finished = step === 4;
+  const hasPhoto = !finished && step >= 1;
+  $('rehearsal-group').textContent = finished ? '시험 2모둠 · 촬영 준비' : '시험 1모둠';
+  [...$('rehearsal-steps').children].forEach((item,index) => {
+    if (index === step) item.setAttribute('aria-current','step');
+    else item.removeAttribute('aria-current');
+    item.toggleAttribute('data-complete',index < step);
+  });
+  $('rehearsal-input-tools').hidden = hasPhoto || finished || pending === 'photo';
+  $('rehearsal-camera').hidden = !!stream && pending !== 'camera';
+  $('rehearsal-camera').disabled = pending === 'camera';
+  $('rehearsal-video').hidden = $('rehearsal-take').hidden = !stream || !!pending;
+  $('rehearsal-original').hidden = !source || !!pending;
+  $('rehearsal-result').hidden = $('rehearsal-output-tools').hidden = !hasPhoto;
+  $('rehearsal-save').textContent = step === 1 ? '시험 PNG 저장' : '시험 PNG 다시 저장';
+  $('rehearsal-save').classList.toggle('primary',step === 1);
+  $('rehearsal-pdf').textContent = step === 3 ? '시험 PDF 다시 저장' : '시험 PDF 저장';
+  $('rehearsal-pdf').classList.toggle('primary',step === 2);
+  $('rehearsal-pdf').hidden = step < 2;
+  $('rehearsal-next').hidden = step !== 3;
+  $('rehearsal-reset').hidden = !hasPhoto && !finished;
+  for (const id of ['rehearsal-save','rehearsal-pdf','rehearsal-paper','rehearsal-next','rehearsal-reset']) {
+    $(id).disabled = !!pending;
+  }
 }
+
+function resetRehearsal(step = 0) {
+  rehearsal.epoch++;
+  rehearsal.step = step;
+  rehearsal.pending = null;
+  rehearsal.source = null;
+  stopRehearsalCamera();
+  for (const id of ['rehearsal-result','rehearsal-print']) {
+    const canvas = $(id);
+    canvas.hidden = true;
+    canvas.width = canvas.height = 0;
+  }
+  $('rehearsal-camera').textContent = '카메라 켜기';
+  $('rehearsal-status').textContent = step === 4
+    ? '시험을 마쳤어요. 사진을 비우고 시험 2모둠으로 이동했어요.'
+    : '시험용 카메라를 켜거나 사진을 불러와 주세요.';
+  renderRehearsal();
+}
+
+const rehearsalIsCurrent = epoch => epoch === rehearsal.epoch && $('rehearsal-dialog').open;
 
 on('rehearsal-open', 'click', () => {
   stopCamera();
-  rehearsalBackground = {background:cut().background, fit:cut().fit};
+  rehearsal.background = {background:cut().background, fit:cut().fit};
   resetRehearsal();
   $('rehearsal-dialog').showModal();
 });
-on('rehearsal-dialog', 'close', resetRehearsal);
+on('rehearsal-dialog', 'close', () => {
+  // A queued close from an earlier rehearsal does not reset a newly opened one.
+  if (!$('rehearsal-dialog').open) resetRehearsal();
+});
 window.addEventListener('pagehide', () => {
   if (!$('rehearsal-dialog').open) return;
   resetRehearsal();
@@ -1768,95 +1833,171 @@ window.addEventListener('pagehide', () => {
 on('rehearsal-reset', 'click', () => { resetRehearsal(); $('rehearsal-camera').focus(); });
 
 on('rehearsal-camera', 'click', async () => {
-  const epoch = ++rehearsalEpoch;
+  const epoch = ++rehearsal.epoch;
   const status = $('rehearsal-status');
   const video = $('rehearsal-video');
-  $('rehearsal-camera').disabled = true;
+  rehearsal.pending = 'camera';
+  rehearsal.source = null;
+  renderRehearsal();
   status.textContent = '카메라 권한 응답을 기다리고 있어요.';
   try {
     const input = await requestCamera('user');
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open || document.hidden) {
+    if (!rehearsalIsCurrent(epoch) || document.hidden) {
       input.getTracks().forEach(track => track.stop());
       return;
     }
-    rehearsalStream = input;
+    rehearsal.stream = input;
     status.textContent = '카메라 영상을 연결하고 있어요.';
     await prepareVideo(video, input);
-    if (epoch !== rehearsalEpoch) return;
-    video.hidden = $('rehearsal-take').hidden = false;
-    $('rehearsal-camera').hidden = true;
-    $('rehearsal-take').focus();
+    if (!rehearsalIsCurrent(epoch)) return;
     status.textContent = '영상이 보이면 시험 촬영을 눌러 주세요.';
-  } catch {
-    if (epoch !== rehearsalEpoch) return;
+  } catch (error) {
+    if (!rehearsalIsCurrent(epoch)) return;
     stopRehearsalCamera();
-    $('rehearsal-camera').disabled = false;
-    status.textContent = '카메라를 열지 못했어요. 권한을 확인하거나 시험용 사진을 불러와 주세요.';
+    const prompts = {
+      NotAllowedError:'카메라 권한을 허용한 뒤 다시 켜거나 시험용 사진을 불러와 주세요.',
+      NotFoundError:'카메라를 찾을 수 없어요. 시험용 사진을 불러오거나 예시를 사용해 주세요.',
+      NotReadableError:'카메라를 쓰는 다른 앱을 닫고 다시 켜거나 시험용 사진을 불러와 주세요.'
+    };
+    $('rehearsal-camera').textContent = '카메라 다시 켜기';
+    status.textContent = prompts[error.name] || '카메라를 다시 켜거나 시험용 사진을 불러와 주세요.';
+  } finally {
+    if (rehearsalIsCurrent(epoch)) {
+      rehearsal.pending = null;
+      renderRehearsal();
+      if (rehearsal.stream) $('rehearsal-take').focus();
+    }
   }
 });
 
-async function prepareRehearsalPhoto(readSource) {
-  const epoch = ++rehearsalEpoch;
+async function prepareRehearsalPhoto(readSource,kind = 'photo') {
+  const epoch = ++rehearsal.epoch;
   const status = $('rehearsal-status');
-  $('rehearsal-input-tools').hidden = true;
-  status.textContent = '시험 사진에서 인물을 오리고 있어요.';
+  rehearsal.pending = 'photo';
+  rehearsal.source = null;
+  renderRehearsal();
+  status.textContent = kind === 'photo' ? '시험 사진에서 인물을 오리고 있어요.' : '시험 사진을 준비하고 있어요.';
+  let canvas;
   try {
     const source = await readSource();
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open) return;
+    if (!rehearsalIsCurrent(epoch)) return;
     stopRehearsalCamera();
-    const result = await segmentPhoto(source);
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open) return;
-    const image = makeCutout(source, result.mask, result.w, result.h);
-    const card = {...rehearsalBackground, items:[]};
-    addItem(card, 'trial', image.width, image.height);
-    const canvas = document.createElement('canvas');
+    let image = source;
+    if (kind === 'photo') {
+      rehearsal.source = source;
+      const result = await segmentPhoto(source);
+      if (!rehearsalIsCurrent(epoch)) return;
+      image = makeCutout(source, result.mask, result.w, result.h);
+    }
+    const card = {...rehearsal.background, items:[]};
+    const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
+    addItem(card,'trial',w,h);
+    card.original = kind === 'original';
+    canvas = document.createElement('canvas');
     canvas.width = CUT_W;
     canvas.height = CUT_H;
-    await drawCut(canvas, card, new Map([['trial',{image,w:image.width,h:image.height}]]), backgrounds);
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open) return;
+    await drawCut(canvas,card,new Map([['trial',{image,w,h,source}]]),backgrounds);
+    if (!rehearsalIsCurrent(epoch)) return;
     const preview = $('rehearsal-result');
     preview.width = canvas.width;
     preview.height = canvas.height;
     preview.getContext('2d').drawImage(canvas, 0, 0);
-    preview.hidden = $('rehearsal-output-tools').hidden = false;
-    status.textContent = '인물 오리기를 마쳤어요. 파일 저장과 인쇄 배치를 확인해 주세요.';
-    $('rehearsal-save').focus();
-  } catch (error) {
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open) return;
-    resetRehearsal();
-    status.textContent = error.message || '시험 사진을 처리하지 못했어요. 다시 시도해 주세요.';
+    rehearsal.source = null;
+    rehearsal.step = 1;
+    status.textContent = kind === 'example' ? '예시 사진이 준비됐어요. PNG를 저장해 보세요.'
+      : kind === 'original' ? '원본 사진으로 계속해요. PNG를 저장해 보세요.'
+        : '인물 오리기를 마쳤어요. PNG를 저장해 보세요.';
+  } catch {
+    if (!rehearsalIsCurrent(epoch)) return;
+    stopRehearsalCamera();
+    $('rehearsal-camera').textContent = '카메라 다시 켜기';
+    status.textContent = rehearsal.source ? '인물을 오리지 못했어요. 원본으로 계속하거나 다른 사진을 골라 주세요.'
+      : '시험 사진을 준비하지 못했어요. 카메라를 다시 켜거나 다른 사진을 골라 주세요.';
+  } finally {
+    if (canvas) canvas.width = canvas.height = 0;
+    if (rehearsalIsCurrent(epoch)) {
+      rehearsal.pending = null;
+      renderRehearsal();
+      if (rehearsal.step === 1) $('rehearsal-save').focus();
+    }
   }
 }
 
 on('rehearsal-take', 'click', () => prepareRehearsalPhoto(() => cameraFrame($('rehearsal-video'), true)));
 on('rehearsal-browse', 'click', () => $('rehearsal-input').click());
+on('rehearsal-example','click',() => prepareRehearsalPhoto(() => loadImage('./assets/demo-person.svg'),'example'));
+on('rehearsal-original','click',() => {
+  const source = rehearsal.source;
+  if (source) prepareRehearsalPhoto(() => source,'original');
+});
 on('rehearsal-input', 'change', event => {
   const file = event.target.files[0];
   event.target.value = '';
   if (file) prepareRehearsalPhoto(() => readPhoto(file));
 });
-on('rehearsal-save', 'click', () => {
-  const epoch = rehearsalEpoch;
-  $('rehearsal-save').disabled = true;
-  $('rehearsal-result').toBlob(blob => {
-    $('rehearsal-save').disabled = false;
-    if (epoch !== rehearsalEpoch || !$('rehearsal-dialog').open) return;
-    if (!blob) { $('rehearsal-status').textContent = '시험 PNG를 만들지 못했어요. 다시 시도해 주세요.'; return; }
-    const url = URL.createObjectURL(blob);
-    downloadImage(url, '상상네컷_시험촬영.png');
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-    $('rehearsal-status').textContent = '시험 PNG 저장을 요청했어요. 기기에서 파일을 열어 확인해 주세요.';
-  }, 'image/png');
+function rehearsalPaper() {
+  return getPrintLayout($('print-paper').value,$('print-copies').value);
+}
+
+async function exportRehearsal(format) {
+  const minimumStep = format === 'png' ? 1 : 2;
+  if (rehearsal.pending || rehearsal.step < minimumStep || rehearsal.step >= 4) return;
+  const {epoch} = rehearsal;
+  const status = $('rehearsal-status');
+  const canvas = $('rehearsal-result');
+  const label = format.toUpperCase();
+  const name = '상상네컷_행사시험_01모둠';
+  rehearsal.pending = format;
+  renderRehearsal();
+  status.textContent = '시험 ' + label + ' 파일을 만들고 있어요.';
+  let next;
+  try {
+    if (format === 'png') {
+      const blob = await canvasBlob(canvas,'image/png');
+      if (!rehearsalIsCurrent(epoch)) return;
+      downloadBlob(blob,name + '.png');
+      if (rehearsal.step === 1) next = 'rehearsal-pdf';
+      status.textContent = '시험 PNG 저장을 요청했어요. 인쇄용 PDF도 만들어 보세요.';
+    } else {
+      const paper = rehearsalPaper();
+      const blob = await canvasBlob(canvas,'image/jpeg',.95);
+      if (!rehearsalIsCurrent(epoch)) return;
+      downloadBlob(createPrintPdf(blob,canvas.width,canvas.height,paper),name + '_인쇄.pdf');
+      next = 'rehearsal-next';
+      status.textContent = '시험 PDF 저장을 요청했어요. PNG와 PDF를 열어 확인해 주세요.';
+    }
+    rehearsal.step = Math.max(rehearsal.step,minimumStep + 1);
+  } catch {
+    if (rehearsalIsCurrent(epoch)) status.textContent = '시험 ' + label + ' 파일을 만들지 못했어요. 같은 버튼을 눌러 다시 시도해 주세요.';
+  } finally {
+    if (rehearsalIsCurrent(epoch)) {
+      rehearsal.pending = null;
+      renderRehearsal();
+      if (next) $(next).focus();
+    }
+  }
+}
+
+on('rehearsal-save','click',() => exportRehearsal('png'));
+on('rehearsal-pdf','click',() => exportRehearsal('pdf'));
+on('rehearsal-next','click',() => {
+  if (rehearsal.step !== 3 || rehearsal.pending) return;
+  resetRehearsal(4);
+  $('rehearsal-status').focus();
 });
 on('rehearsal-paper', 'click', () => {
   const paper = $('rehearsal-print');
   paper.hidden = false;
-  drawPaperPreview(paper, $('rehearsal-result'), getPrintLayout($('print-paper').value, $('print-copies').value));
+  drawPaperPreview(paper,$('rehearsal-result'),rehearsalPaper());
   paper.scrollIntoView({block:'nearest'});
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && $('rehearsal-dialog').open && (rehearsalStream || $('rehearsal-camera').disabled)) {
-    resetRehearsal();
+  if (document.hidden && $('rehearsal-dialog').open && (rehearsal.pending === 'camera' || (rehearsal.stream && !rehearsal.pending))) {
+    rehearsal.epoch++;
+    rehearsal.pending = null;
+    stopRehearsalCamera();
+    $('rehearsal-camera').textContent = '카메라 다시 켜기';
+    renderRehearsal();
     $('rehearsal-status').textContent = '다른 화면으로 이동해 카메라를 껐어요. 다시 켤 수 있어요.';
   }
 });
@@ -2068,16 +2209,17 @@ function renderFinishControls() {
   $('download-partial').textContent = '찍은 ' + filled + '컷만 저장';
   $('download').textContent = count === 4 ? '네컷 저장' : count + '컷 저장';
   $('download').disabled = busy || running || !complete;
-  $('share-prepare').hidden = !complete || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function';
+  $('share-prepare').hidden = !filled || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function';
   $('share-prepare').disabled = busy || running;
   for (const id of ['download-small','export-view','cut-download']) $(id).disabled = busy || running || !filled;
   for (const id of ['print-photo','download-pdf']) $(id).disabled = busy || running || !filled;
   if (!filled) clearPaperPreview();
-  const saved = exportIsCurrent(requestedExport);
+  const requested = currentOutputRequest();
   const failed = exportIsCurrent(exportFailure);
-  $('export-status').hidden = !saved && !failed;
+  $('export-status').hidden = !requested && !failed;
+  $('export-status').classList.toggle('output-feedback',!failed && !!requested);
   $('export-status').textContent = failed ? exportFailure.message
-    : saved ? outputRequestLabel(requestedExport) + ' 저장을 요청했어요. 기기에서 파일을 확인해 주세요.' : '';
+    : requested ? outputFeedback(requested) : '';
 }
 
 function updateMobileAction() {
@@ -2098,22 +2240,33 @@ function updateMobileAction() {
     button.dataset.target = target;
   }
   if (target !== 'download') button.parentElement.removeAttribute('data-inline-save-visible');
-  button.textContent = cameraConnecting && target === 'start-camera' ? '카메라 연결 중' : entry.textContent;
+  button.textContent = cameraConnecting && target === 'start-camera' ? '카메라 연결 중'
+    : target === 'download' ? '사진 저장' : entry.textContent;
   button.disabled = entry.disabled || (busy && target !== 'stop-capture');
   const output = step === 'finish' && ['download','download-partial'].includes(target);
+  const requested = output ? currentOutputRequest() : null;
+  const handoff = !!requested && !!(eventSession || classroomMode) && !($('new-group').hidden || (eventSession?.retry && !isComplete(project)));
+  const shiftFocus = handoff && !button.hidden && document.activeElement === button;
+  button.hidden = handoff;
+  const status = $('mobile-output-status');
+  status.hidden = !requested;
+  status.textContent = requested ? (requested.delivery === 'share' ? '기기 공유에 사진을 전달했어요.'
+    : requested.delivery === 'print' ? '인쇄 창을 열었어요.' : outputRequestLabel(requested) + ' 저장 요청됨') : '';
   $('mobile-start-import').hidden = step !== 'background';
   $('mobile-start-import').disabled = $('start-import').disabled;
   $('mobile-output-actions').hidden = !output;
-  $('mobile-pdf').disabled = $('download-pdf').disabled;
+  $('mobile-pdf').disabled = busy || running;
   $('mobile-handoff').disabled = $('new-group').disabled;
-  $('mobile-handoff').hidden = $('new-group').hidden || !(eventSession || classroomMode);
+  $('mobile-handoff').hidden = !handoff;
+  $('mobile-handoff').textContent = $('new-group').textContent.replace(/ 시작$/,'');
+  if (shiftFocus) $('mobile-handoff').focus({preventScroll:true});
 }
 
 if ('IntersectionObserver' in window) {
   const inlineSave = $('download');
   const observer = new IntersectionObserver(([entry]) => {
     const bar = $('mobile-action').parentElement;
-    bar.toggleAttribute('data-inline-save-visible', entry.intersectionRatio === 1 && step === 'finish' && !eventSession);
+    bar.toggleAttribute('data-inline-save-visible', entry.intersectionRatio === 1 && step === 'finish' && !eventSession && !classroomMode);
   }, {threshold: 1, rootMargin: '0px 0px -68px'});
   observer.observe(inlineSave);
   const startObserver = new IntersectionObserver(([entry]) => {
@@ -2129,7 +2282,7 @@ on('mobile-action', 'click', () => {
 });
 on('mobile-start-import','click',() => $('start-import').click());
 on('mobile-pdf','click',() => {
-  const panel = $('finish-print-details');
+  const panel = $('finish-more');
   panel.open = true;
   panel.querySelector('summary').focus({preventScroll:true});
   panel.scrollIntoView({block:'start'});
@@ -2227,7 +2380,7 @@ function updateEventView() {
   $('event-open').textContent = eventSession.pinHash ? '교사 메뉴' : '행사 현황';
   const station = eventSession.station;
   $('event-station-label').hidden = !station;
-  $('event-station-label').textContent = station ? station.name + ' · ' + station.first + '~' + station.last + '모둠' : '';
+  $('event-station-label').textContent = station ? station.name + ' · ' + stationGroupLabel(station,'모둠') : '';
   if ($('event-current').textContent !== current) $('event-current').textContent = current;
   const prompt = $('event-student-prompt');
   prompt.hidden = !group;
@@ -2292,6 +2445,7 @@ function renderEventBoard() {
   $('event-station-merge').hidden = !!eventSession.station;
   $('event-backup-save').hidden = !eventSession.round;
   $('station-report-save').hidden = !eventSession.station;
+  $('station-update-open').hidden = !eventSession.station?.id;
 }
 
 function syncEventBoardControls() {
@@ -2309,7 +2463,13 @@ async function moveEventGroup(action, group) {
   eventWorking = true;
   syncEventBoardControls();
   try {
-    if (isDirty() && !await confirmAction(
+    const dirty = isDirty();
+    if (action === 'retry') {
+      const description = '새 사진을 확정할 때까지 기존 저장 결과와 인쇄 기록을 유지해요.';
+      const dirtyNote = ' 계속하면 현재 편집 중인 사진을 비워요.';
+      if (!await confirmAction(group + '모둠의 재촬영을 시작할까요?',description + (dirty ? dirtyNote : ''),
+        {yesLabel:'재촬영 승인',noLabel:'현재 화면 유지'})) return;
+    } else if (dirty && !await confirmAction(
       current + '모둠의 사진을 비울까요?',
       action === 'cancel-retry' ? '이번에 찍은 재촬영 컷을 비우고 이전 저장 기록으로 돌아가요.'
         : '계속하면 현재 컷과 편집 기록을 비워요. 사진을 보관하려면 사진 화면에서 먼저 저장해 주세요.',
@@ -2448,6 +2608,7 @@ async function saveBatchPdf(pdf,filename,files,pages) {
   if (eventSession?.round) {
     const report = inspectEventFiles(eventSession,files.map(file => file.blob.name),
       {acceptLegacy:$('event-report-dialog').open && $('event-report-legacy').checked});
+    if (report.rows.some(row => row.older || row.newer)) throw Error('이전 또는 미확정 PNG를 빼고 최신 사진을 선택해 주세요.');
     const groups = report.rows.filter(row => row.group === 'done' && eventSession.retry !== row.number)
       .flatMap(row => row.png.map(index => ({number:row.number,copies:files[index].copies})));
     if (groups.length) {
@@ -2497,7 +2658,9 @@ on('recent-print-history','click',() => openPrintHistory(selectedRecentEvent()))
 
 function fileReportLabel(row,checked) {
   if (!checked) return '미점검';
-  return row.missing ? '파일 누락' : '파일 ' + row.files + '개' + (row.duplicates ? ' · 중복 ' + row.duplicates + '개' : '');
+  const current = row.missing ? '최신 파일 누락' : '파일 ' + row.files + '개';
+  return current + (row.duplicates ? ' · 중복 ' + row.duplicates + '개' : '')
+    + (row.older ? ' · 이전 파일 ' + row.older + '개' : '') + (row.newer ? ' · 미확정 파일 ' + row.newer + '개' : '');
 }
 
 function renderEventReport(focusNumber) {
@@ -2676,13 +2839,26 @@ function selectedRecentEvent() {
 
 function renderRecentEvent() {
   const selected = selectedRecentEvent();
+  const combined = selected && !selected.station && recentResultRounds.find(round => round.event.id === selected.id);
   $('event-history-save').disabled = !selected;
   $('recent-print-history').disabled = !selected?.printBatches?.length;
+  $('recent-station-results').hidden = !combined;
   $('station-history-save').hidden = !selected?.station;
   $('event-history-status').textContent = selected
     ? eventGroupTotal(selected) + '모둠 중 ' + selected.completed + '모둠 완료 · 재출력 ' + selected.reprint.length + '모둠'
     : '종료한 행사 기록이 없어요.';
   const rows = selected ? selected.inspection?.rows || inspectEventFiles(selected,[]).rows : [];
+  const historyMissing = $('event-history-missing');
+  historyMissing.hidden = !selected;
+  if (combined) {
+    const view = stationPrintView(combined);
+    const checked = combined.printing?.audit?.rows.filter(row => row.key === view.keys[row.number]);
+    historyMissing.textContent = '촬영대 합산 완료 ' + view.event.completed + '모둠 · 미완료 ' + view.pending.length + '모둠'
+      + (checked?.length ? ' · 마지막 점검 파일 누락 ' + checked.filter(row => !row.files).length + '모둠' : ' · 합산 파일 미점검');
+  } else {
+    historyMissing.textContent = selected?.inspection
+      ? '종료 전 점검 파일 누락 ' + rows.filter(row => row.missing).length + '모둠' : '저장 파일 미점검';
+  }
   $('event-history-rows').replaceChildren(...rows.filter(row => row.group !== 'unassigned').map(row => {
     const li = document.createElement('li');
     const name = document.createElement('strong');
@@ -2700,7 +2876,7 @@ function renderRecentEvent() {
   }));
 }
 on('event-history-open','click',safe(async () => {
-  recentEvents = await readRecentEvents();
+  [recentEvents,recentResultRounds] = await Promise.all([readRecentEvents(),listStationResultRounds()]);
   const dateFormatter = new Intl.DateTimeFormat('ko-KR',{dateStyle:'short',timeZone:'Asia/Seoul'});
   $('event-history-list').replaceChildren(...recentEvents.map((event,index) => new Option(
     [event.title,event.round?.date || dateFormatter.format(new Date(event.closedAt)),event.round?.code,event.station?.name].filter(Boolean).join(' · '),index
@@ -2758,6 +2934,7 @@ async function applyRunningEvent(state,saved) {
 }
 
 let editingStation = null;
+let stationTransfer = null;
 
 function formatGroupRanges(numbers) {
   const ranges = [];
@@ -2767,6 +2944,11 @@ function formatGroupRanges(numbers) {
     else ranges.push([number,number]);
   }
   return ranges.map(([first,last]) => first === last ? first : first + '~' + last).join(', ');
+}
+
+function stationGroupLabel(station,suffix) {
+  const numbers = stationNumbers(station);
+  return numbers.length ? formatGroupRanges(numbers) + suffix : '현재 담당 모둠 없음';
 }
 
 function editStation(station = null) {
@@ -2779,6 +2961,7 @@ function editStation(station = null) {
   $('station-name').value = station?.name || '';
   $('station-first').value = first;
   $('station-last').value = station?.last ?? last;
+  $('station-first').readOnly = $('station-last').readOnly = !!station?.groups;
   $('station-first').max = $('station-last').max = total;
   $('station-assign-save').textContent = station ? '배정 변경' : '배정표에 추가';
   $('station-assign-cancel').hidden = !station;
@@ -2801,27 +2984,92 @@ function renderStationPlan() {
     : total + '모둠 모두 배정됐어요.';
   $('station-assign-rows').replaceChildren(...plan.map(station => {
     const row = document.createElement('li');
+    row.dataset.stationId = station.id;
     const label = document.createElement('strong');
-    label.textContent = station.name + ' · ' + (station.first === station.last ? station.first : station.first + '~' + station.last) + '번';
+    label.textContent = station.name + ' · ' + stationGroupLabel(station,'번')
+      + (station.generation > 1 ? ' · 배정 ' + station.generation + '차' : '');
     row.append(label,eventOperationButton('배정 파일 저장',() => exportStationAssignment(station)),
-      eventOperationButton('편집',() => { editStation(station); $('station-name').focus(); }),
-      eventOperationButton('삭제',() => changeStationPlan(plan.filter(entry => entry.id !== station.id),'배정을 삭제했어요.')));
+      eventOperationButton('편집',() => { editStation(station); $('station-name').focus(); }));
+    if (!station.routes?.length) row.append(eventOperationButton('삭제',
+      () => changeStationPlan(plan.filter(entry => entry.id !== station.id),'배정을 삭제했어요.')));
+    if (plan.length > 1 && stationNumbers(station).length) row.append(eventOperationButton('남은 모둠 이관',
+      () => showStationTransfer(station,plan)));
     return row;
   }));
 }
 
-async function changeStationPlan(entries,notice) {
-  if (eventWorking) return;
+async function changeStationPlan(entries,notice,transfer) {
+  if (eventWorking) return false;
   eventWorking = $('station-assign-save').disabled = true;
   const status = $('station-assign-status');
   try {
-    eventSession = await setStationPlan(eventSession,entries);
+    eventSession = await setStationPlan(eventSession,entries,transfer);
     editStation();
     renderStationPlan();
     status.textContent = notice;
-  } catch (error) { status.textContent = error.message; }
+    return true;
+  } catch (error) {
+    (transfer ? $('station-transfer-summary') : status).textContent = error.message;
+    return false;
+  }
   finally { eventWorking = $('station-assign-save').disabled = false; }
 }
+
+async function refreshStationTransfer() {
+  const draft = stationTransfer;
+  const target = $('station-transfer-target').value;
+  if (!draft || !target) return;
+  draft.preview = null;
+  const summary = $('station-transfer-summary');
+  const button = $('station-transfer-apply');
+  button.disabled = true;
+  summary.textContent = '최근 촬영대 결과를 확인하고 있어요.';
+  const saved = await readStationResults(eventSession.id);
+  if (stationTransfer !== draft || $('station-transfer-target').value !== target) return;
+  const preview = previewStationTransfer(eventSession.stationPlan,saved?.files || [],draft.source.id,target,eventSession.total);
+  stationTransfer.preview = preview;
+  summary.textContent = (preview.complete.length ? '기존 촬영대에 남는 완료 모둠 ' + formatGroupRanges(preview.complete) + '번. ' : '')
+    + (preview.moving.length ? '이관할 모둠 ' + formatGroupRanges(preview.moving) + '번.'
+      : '이관할 모둠이 없어요.')
+    + (preview.hasResult ? '' : ' 아직 이 촬영대의 결과를 가져오지 않았어요. 저장을 마친 모둠이 있다면 결과를 먼저 합쳐 주세요.');
+  button.disabled = !preview.moving.length;
+}
+
+async function showStationTransfer(source,plan) {
+  if (eventWorking) return;
+  stationTransfer = {source,preview:null};
+  $('station-transfer-source').textContent = source.name + ' · ' + stationGroupLabel(source,'번');
+  $('station-transfer-target').replaceChildren(...plan.filter(station => station.id !== source.id)
+    .map(station => new Option(station.name,station.id)));
+  $('station-transfer-dialog').showModal();
+  await refreshStationTransfer();
+}
+
+on('station-transfer-target','change',safe(refreshStationTransfer));
+on('station-transfer-form','submit',safe(async event => {
+  event.preventDefault();
+  const draft = stationTransfer;
+  if (eventWorking || !draft?.preview?.moving.length) return;
+  const targetId = $('station-transfer-target').value;
+  const sourceId = draft.source.id;
+  const target = eventSession.stationPlan.find(station => station.id === targetId);
+  const {plan,moving} = draft.preview;
+  $('station-transfer-apply').disabled = true;
+  $('station-transfer-target').disabled = true;
+  try {
+    if (await changeStationPlan(plan,target.name + '에 ' + moving.length + '모둠을 이관했어요. '
+      + '두 촬영대에서 해당 촬영대의 새 배정 파일을 가져와 주세요.',{sourceId,targetId,moving})) {
+      $('station-transfer-dialog').close();
+    } else {
+      const error = $('station-transfer-summary').textContent;
+      await refreshStationTransfer();
+      $('station-transfer-summary').textContent = error + ' ' + $('station-transfer-summary').textContent;
+    }
+  } finally { $('station-transfer-target').disabled = false; }
+}));
+on('station-transfer-dialog','close',() => {
+  if (!$('station-transfer-dialog').open) stationTransfer = null;
+});
 
 async function exportStationAssignment(station) {
   if (eventWorking) return;
@@ -2854,7 +3102,7 @@ on('station-assign-form','submit',safe(async event => {
   const first = $('station-first').valueAsNumber;
   const last = $('station-last').valueAsNumber;
   const changed = existing && (existing.name !== name || existing.first !== first || existing.last !== last);
-  const station = {name,first,last,id:existing?.id || uid(),generation:existing ? existing.generation + Number(changed) : 1};
+  const station = {...existing,name,first,last,id:existing?.id || uid(),generation:existing ? existing.generation + Number(changed) : 1};
   const entries = (eventSession.stationPlan || []).filter(entry => entry.id !== station.id);
   await changeStationPlan([...entries,station],existing ? '촬영대 배정을 변경했어요.' : '배정표에 추가했어요.');
 }));
@@ -2881,19 +3129,55 @@ on('station-assignment-input','change',safe(async event => {
   finally { eventWorking = $('station-import').disabled = false; }
 }));
 
+on('station-update-open','click',() => $('station-update-input').click());
+on('station-update-input','change',safe(async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || eventWorking || !eventSession?.station || busy || running) return;
+  const status = $('station-update-status');
+  status.hidden = false;
+  if (isDirty()) {
+    status.textContent = '현재 모둠의 작업을 마친 뒤 새 배정 파일을 가져와 주세요.';
+    return;
+  }
+  eventWorking = true;
+  syncEventBoardControls();
+  try {
+    const previous = eventSession;
+    const {event:incoming} = openStationAssignment(await readStationJson(file,71 * 1024 * 1024));
+    const updated = applyStationAssignment(previous,incoming);
+    if (!await confirmAction('새 촬영대 배정을 적용할까요?',updated.station.name + ' · '
+      + stationGroupLabel(updated.station,'모둠') + ' · 완료 ' + updated.completed + '모둠 유지',
+    {yesLabel:'새 배정 적용'})) return;
+    eventSession = await applyActiveStationAssignment(previous,incoming);
+    status.hidden = true;
+    $('event-dialog').close();
+    syncClassroomMode();
+    await resetForNextGroup(false);
+    message('새 촬영대 배정을 적용했어요.');
+  } catch (error) { status.textContent = error.message || '새 배정 파일을 적용하지 못했어요.'; }
+  finally { eventWorking = false; syncEventBoardControls(); }
+}));
+
+async function saveRunningEventBackup() {
+  const saved = await readEvent();
+  if (saved?.event.id !== eventSession.id || saved.event.revision !== eventSession.revision) {
+    throw Error('다른 창에서 행사 진행이 바뀌었어요. 화면을 새로고침해 주세요.');
+  }
+  const combined = await readStationResults(saved.event.id);
+  const backup = eventBackup(saved.event,await portableEventSettings(saved),combined?.files,combined?.printing,combined?.revision || 0);
+  const blob = new Blob([JSON.stringify(backup)],{type:'application/json'});
+  eventSession = await recordEventBackup(saved.event,combined?.revision || 0,new Date().toISOString());
+  downloadBlob(blob,eventFilePrefix(saved.event) + '_운영백업.json');
+}
+
 on('event-backup-save','click',safe(async () => {
   if (!eventSession || eventWorking) return;
   const status = $('event-backup-status');
   eventWorking = true;
   syncEventBoardControls();
   try {
-    const saved = await readEvent();
-    if (saved?.event.id !== eventSession.id || saved.event.revision !== eventSession.revision) {
-      throw Error('다른 창에서 행사 진행이 바뀌었어요. 화면을 새로고침해 주세요.');
-    }
-    const combined = await readStationResults(saved.event.id);
-    const backup = eventBackup(saved.event,await portableEventSettings(saved),combined?.files);
-    downloadJson(backup,eventFilePrefix(saved.event) + '_운영백업');
+    await saveRunningEventBackup();
     status.textContent = '행사 운영 백업 저장을 요청했어요. 사진 파일은 별도로 보관해 주세요.';
   } catch (error) { status.textContent = error.message; }
   finally { eventWorking = false; syncEventBoardControls(); }
@@ -2920,7 +3204,7 @@ on('event-backup-input','change',safe(async event => {
       status.textContent = '복원을 취소했어요.';
       return;
     }
-    const state = await restoreEventBackup(backup.event,saved.preset,saved.backgrounds,saved.logo,backup.results);
+    const state = await restoreEventBackup(backup.event,saved.preset,saved.backgrounds,saved.logo,backup.results,backup.printing,backup.roundRevision);
     await applyRunningEvent(state,saved);
     status.hidden = true;
     message('행사 운영 기록을 복원했어요.');
@@ -2937,12 +3221,68 @@ on('station-history-save','click',() => downloadStationResult(selectedRecentEven
 
 let mergedStations = null;
 let stationResultRounds = [];
+let stationPrintRound = null;
+let stationPrintFiles = null;
+const stationPrintSelection = new Set();
+const stationPrintChoices = new Map();
+
+function stationFileReport() {
+  return stationPrintFiles && mergedStations
+    ? inspectEventFiles(mergedStations.event,stationPrintFiles.map(file => file.name)) : null;
+}
+
+function stationCsvReport() {
+  const current = stationFileReport();
+  if (current) return current;
+  if (!stationPrintRound?.printing?.audit) return null;
+  const report = inspectEventFiles(mergedStations.event,[]);
+  const rows = report.rows.map(row => {
+    const checked = stationAuditRow(row.number,null);
+    if (!checked) return {...row,checked:false};
+    const {files,duplicates,older,newer} = checked;
+    return {...row,files,duplicates,older,newer,missing:!files};
+  });
+  return {...report,rows,skipped:stationPrintRound.printing.audit.skipped};
+}
+
+function stationAuditRow(number,report) {
+  if (report) return report.rows[number - 1];
+  return stationPrintRound?.printing?.audit?.rows.find(row => row.number === number && row.key === mergedStations.keys[number]);
+}
+
+function stationPrintRows(report) {
+  const filter = $('station-print-filter').value;
+  const labels = {waiting:'출력 대기',reprint:'재출력 필요',prepared:'PDF 준비',printed:'인쇄 확인'};
+  const {event} = mergedStations;
+  return event.groups.flatMap((group,index) => {
+    const number = index + 1;
+    if (filter === 'all' || (filter === 'missing' ? group === 'done' && stationAuditRow(number,report)?.files === 0
+      : eventPrintLabel(event,number) === labels[filter])) return [number];
+    return [];
+  });
+}
+
+function stationPrintButtons(report) {
+  const selected = stationPrintSelection.size;
+  $('station-print-clear').disabled = $('station-print-confirm').disabled = $('station-print-reprint').disabled = !selected;
+  $('station-print-create').disabled = !selected || ![...stationPrintSelection].some(number => report?.rows[number - 1]?.png.length);
+  $('station-print-history').disabled = !stationPrintRound?.printing?.batches?.length;
+}
 
 function renderStationResults(saved,notice = '') {
-  mergedStations = saved ? mergeStationResults(saved.files) : null;
+  if (saved?.event.id !== stationPrintRound?.event.id) {
+    stationPrintFiles = null;
+    stationPrintSelection.clear();
+    stationPrintChoices.clear();
+    $('station-print-filter').value = 'all';
+    $('station-print-status').textContent = '';
+  }
+  stationPrintRound = saved;
+  mergedStations = saved ? stationPrintView(saved) : null;
   const status = $('station-merge-status');
   const rows = $('station-merge-rows');
   $('station-merge-save').disabled = !mergedStations;
+  $('station-print-controls').hidden = !mergedStations;
   rows.replaceChildren();
   if (!mergedStations) {
     status.textContent = '촬영대에서 저장한 결과 JSON을 가져오면 회차별로 보관돼요.';
@@ -2951,8 +3291,20 @@ function renderStationResults(saved,notice = '') {
   const {event,conflict,pending,stationCount} = mergedStations;
   status.textContent = event.title + ' · ' + event.round.code + ' · ' + stationCount + '개 촬영대 · 완료 '
     + event.completed + '모둠 · 미완료 ' + pending.length + '모둠 · 번호 중복 ' + conflict.length + '개' + notice;
-  rows.replaceChildren(...event.groups.map((group,index) => {
-    const number = index + 1;
+  const report = stationFileReport();
+  const fileStatus = $('station-file-status');
+  const audited = report || saved.printing?.audit;
+  for (const number of stationPrintSelection) if (!mergedStations.keys[number]) stationPrintSelection.delete(number);
+  if (audited) {
+    const checked = event.groups.flatMap((state,index) => state === 'done' ? [stationAuditRow(index + 1,report)].filter(Boolean) : []);
+    fileStatus.textContent = (report ? '선택한 파일' : '마지막 파일 점검') + ' · 점검 ' + checked.length + '/' + event.completed + '모둠 · 누락 '
+      + checked.filter(row => !row.files).length
+      + '모둠 · 중복 ' + checked.reduce((sum,row) => sum + row.duplicates,0) + '개 · 점검 대상 외 '
+      + (audited.skipped + (audited.pendingLegacy || 0)) + '개'
+      + (!report ? ' · 인쇄하려면 PNG를 다시 선택해 주세요.' : '');
+  } else fileStatus.textContent = '완료 모둠의 PNG를 선택하면 회차와 사진 버전을 확인해요.';
+  rows.replaceChildren(...stationPrintRows(report).map(number => {
+    const group = event.groups[number - 1];
     const row = document.createElement('li');
     const name = document.createElement('strong');
     name.textContent = number + '모둠';
@@ -2967,8 +3319,33 @@ function renderStationResults(saved,notice = '') {
       label.textContent = print;
       row.append(label);
     }
+    if (group === 'done') {
+      const auditRow = stationAuditRow(number,report);
+      const files = document.createElement('span');
+      files.textContent = auditRow ? fileReportLabel({...auditRow,missing:!auditRow.files},true) : '파일 미점검';
+      files.classList.toggle('report-missing',!!auditRow && !auditRow.files);
+      const selection = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.dataset.stationPrintGroup = number;
+      check.checked = stationPrintSelection.has(number);
+      check.setAttribute('aria-label',number + '모둠 인쇄 작업 선택');
+      selection.className = 'check';
+      selection.append(check,'선택');
+      row.append(files,selection);
+      if (auditRow?.png?.length > 1) {
+        const pick = document.createElement('select');
+        pick.className = 'report-print-choice';
+        pick.dataset.stationPrintChoice = number;
+        pick.setAttribute('aria-label',number + '모둠 인쇄용 PNG');
+        pick.append(new Option('인쇄할 PNG 선택',''),...auditRow.png.map(index => new Option(stationPrintFiles[index].name,index)));
+        pick.value = auditRow.png.includes(stationPrintChoices.get(number)) ? stationPrintChoices.get(number) : '';
+        row.append(pick);
+      }
+    }
     return row;
   }));
+  stationPrintButtons(report);
 }
 
 async function refreshStationResultRounds(id,notice) {
@@ -2982,12 +3359,13 @@ async function refreshStationResultRounds(id,notice) {
   renderStationResults(stationResultRounds[select.selectedIndex],notice);
 }
 
-async function openStationResults() {
-  await refreshStationResultRounds(eventSession?.id || $('station-merge-round').value);
+async function openStationResults(id) {
+  await refreshStationResultRounds(id || eventSession?.id || $('station-merge-round').value);
   $('station-merge-dialog').showModal();
 }
-on('station-merge-open','click',safe(openStationResults));
-on('event-station-merge','click',safe(openStationResults));
+on('station-merge-open','click',safe(() => openStationResults()));
+on('event-station-merge','click',safe(() => openStationResults()));
+on('recent-station-results','click',safe(() => openStationResults(selectedRecentEvent()?.id)));
 on('station-merge-round','change',event => renderStationResults(stationResultRounds[event.target.selectedIndex]));
 on('station-merge-choose','click',() => $('station-merge-input').click());
 on('station-merge-input','change',safe(async event => {
@@ -3004,8 +3382,8 @@ on('station-merge-input','change',safe(async event => {
       throw Error('진행 중인 행사와 같은 회차의 결과 파일을 선택해 주세요.');
     }
     const result = await saveStationResults(data);
-    const before = result.previous.length ? mergeStationResults(result.previous).event.groups : [];
-    const added = mergeStationResults(result.files).event.groups.filter((state,index) => state === 'done' && before[index] !== 'done').length;
+    const before = result.previous.length ? mergeStationResults(result.previous,result.plan).event.groups : [];
+    const added = mergeStationResults(result.files,result.plan).event.groups.filter((state,index) => state === 'done' && before[index] !== 'done').length;
     await refreshStationResultRounds(result.event.id,' · 새로 완료 ' + added + '모둠'
       + (result.ignored ? ' · 기존 최신본 유지 ' + result.ignored + '개' : ''));
   } catch (error) { status.textContent = error.message || '촬영대 결과를 합치지 못했어요.'; }
@@ -3017,20 +3395,181 @@ on('station-merge-input','change',safe(async event => {
 on('station-merge-save','click',() => {
   if (!mergedStations) return;
   const event = mergedStations.event;
-  downloadBlob(new Blob([eventReportCsv(event,null)],{type:'text/csv;charset=utf-8'}),eventFilePrefix(event) + '_촬영대합산.csv');
+  downloadBlob(new Blob([eventReportCsv(event,stationCsvReport())],{type:'text/csv;charset=utf-8'}),eventFilePrefix(event) + '_촬영대합산.csv');
 });
 
-on('event-end','click',safe(async () => {
-  if (!eventSession || eventWorking) return;
-  const state = eventSession;
-  const complete = state.completed === eventGroupTotal(state) && !state.retry;
-  eventWorking = true;
-  syncEventBoardControls();
+function stationUnlockFiles() {
+  stationPrintFiles = null;
+  stationPrintChoices.clear();
+  stationPrintSelection.clear();
+}
+
+$('station-merge-dialog').addEventListener('close',stationUnlockFiles);
+window.addEventListener('pagehide',stationUnlockFiles);
+on('station-print-choose','click',() => $('station-print-input').click());
+on('station-print-input','change',safe(async event => {
+  const files = [...event.target.files];
+  event.target.value = '';
+  if (!files.length || !mergedStations || $('station-print-choose').disabled) return;
+  const round = stationPrintRound;
+  const report = inspectEventFiles(mergedStations.event,files.map(file => file.name));
+  const rows = report.rows.filter(row => row.group === 'done').map(({number,files,duplicates,older,newer}) =>
+    ({number,key:mergedStations.keys[number],files,duplicates,older,newer}));
+  const choose = $('station-print-choose');
+  choose.disabled = true;
   try {
-    if (!await confirmAction('행사 모드를 종료할까요?', complete
-      ? '모둠별 결과를 최근 행사 기록에 남겨요.'
-      : '현재 편집 중인 컷은 화면에 남아요. 모둠별 진행 상태는 최근 행사 기록에 남겨요.', {yesLabel:'행사 모드 종료'})) return;
-    await finishEvent(state,currentEventFileReport());
+    const next = await updateStationPrint(round,{audit:{rows,skipped:report.skipped + report.pendingLegacy}});
+    if (!$('station-merge-dialog').open || stationPrintRound !== round) return;
+    stationPrintFiles = files;
+    stationPrintChoices.clear();
+    renderStationResults(next);
+    $('station-print-status').textContent = '';
+  } catch (error) { $('station-print-status').textContent = error.message; }
+  finally { choose.disabled = false; }
+}));
+on('station-print-filter','change',() => {
+  stationPrintSelection.clear();
+  renderStationResults(stationPrintRound);
+});
+on('station-merge-rows','change',event => {
+  const {stationPrintGroup,stationPrintChoice} = event.target.dataset;
+  if (stationPrintGroup) {
+    const number = Number(stationPrintGroup);
+    if (event.target.checked) stationPrintSelection.add(number);
+    else stationPrintSelection.delete(number);
+    stationPrintButtons(stationFileReport());
+  } else if (stationPrintChoice) {
+    if (event.target.value) stationPrintChoices.set(Number(stationPrintChoice),Number(event.target.value));
+    else stationPrintChoices.delete(Number(stationPrintChoice));
+  }
+});
+on('station-print-select','click',() => {
+  stationPrintRows(stationFileReport()).filter(number => mergedStations.keys[number]).forEach(number => stationPrintSelection.add(number));
+  renderStationResults(stationPrintRound);
+});
+on('station-print-clear','click',() => {
+  stationPrintSelection.clear();
+  renderStationResults(stationPrintRound);
+});
+
+async function setStationPrintDecision(state) {
+  if (!stationPrintSelection.size) return;
+  const groups = [...stationPrintSelection].map(number => ({number,key:mergedStations.keys[number]}));
+  if (state === 'printed' && !await confirmAction('인쇄물을 확인했나요?',groups.length + '모둠의 실물 인쇄 확인을 기록해요.',
+    {yesLabel:'실물 확인 기록'})) return;
+  const next = await updateStationPrint(stationPrintRound,{groups,state});
+  stationPrintSelection.clear();
+  renderStationResults(next);
+  $('station-print-status').textContent = groups.length + '모둠에 ' + (state === 'printed' ? '인쇄 확인' : '재출력 필요') + '를 기록했어요.';
+}
+on('station-print-confirm','click',safe(() => setStationPrintDecision('printed')));
+on('station-print-reprint','click',safe(() => setStationPrintDecision('reprint')));
+
+on('station-print-create','click',safe(async () => {
+  const report = stationFileReport();
+  if (!report) return;
+  const round = stationPrintRound;
+  const wanted = [...stationPrintSelection].filter(number => report.rows[number - 1]?.png.length).sort((a,b) => a-b);
+  const {groups,remaining} = selectStationBatch(wanted,batchPrintFileLimit);
+  const mapping = new Map();
+  for (const number of groups) {
+    const {png} = report.rows[number - 1];
+    const index = png.length === 1 ? png[0] : stationPrintChoices.get(number);
+    if (!png.includes(index)) {
+      $('station-print-status').textContent = number + '모둠의 인쇄용 PNG를 선택해 주세요.';
+      $('station-merge-rows').querySelector('[data-station-print-choice="' + number + '"]')?.focus();
+      return;
+    }
+    mapping.set(stationPrintFiles[index],{number,key:mergedStations.keys[number]});
+  }
+  if (!mapping.size) return;
+  $('station-print-status').textContent = groups.length + '모둠을 PDF 묶음으로 열었어요.'
+    + (remaining ? ' 다음 묶음에 ' + remaining + '모둠이 남았어요.' : '');
+  await openBatchPrint([...mapping.keys()],{fixedFiles:true,savePdf:async (pdf,_filename,files,pages) => {
+    const groups = files.map(file => ({...mapping.get(file.blob),copies:file.copies}));
+    const next = await updateStationPrint(round,{groups,pages});
+    const batch = next.printing.batches.at(-1);
+    const name = eventFilePrefix(next.event) + '_촬영대합산_모아인쇄_' + String(batch.number).padStart(2,'0') + '_A4.pdf';
+    downloadBlob(pdf,name);
+    groups.forEach(({number}) => stationPrintSelection.delete(number));
+    renderStationResults(next);
+    const queued = wanted.length - groups.length;
+    $('station-print-status').textContent = batch.number + '번 묶음 PDF가 준비됐어요.'
+      + (queued ? ' 남은 ' + queued + '모둠으로 다음 PDF를 만들 수 있어요.' : '');
+    $('batch-print-dialog').close();
+  }});
+}));
+
+on('station-print-history','click',() => {
+  const batches = stationPrintRound?.printing?.batches || [];
+  $('print-history-status').textContent = '합산 인쇄 PDF ' + batches.length + '개 묶음 · ' + mergedStations.event.title;
+  $('print-history-rows').replaceChildren(...batches.slice().reverse().map(batch => {
+    const row = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = '묶음 ' + String(batch.number).padStart(2,'0') + ' · ' + batch.pages + '쪽';
+    const groups = document.createElement('span');
+    groups.textContent = batch.groups.map(({number,key,copies}) => {
+      const current = mergedStations.keys[number] === key;
+      return number + '모둠 ' + copies + '장 (' + (current ? eventPrintLabel(mergedStations.event,number) : '이전 사진') + ')';
+    }).join(' · ');
+    row.append(heading,groups);
+    return row;
+  }));
+  $('print-history-dialog').showModal();
+});
+
+async function renderEventClose(status = '') {
+  const state = eventSession;
+  const combined = state.station ? null : await readStationResults(state.id);
+  const report = combined && stationPrintView(combined);
+  $('event-close-progress').textContent = report
+    ? '촬영대 합산 완료 ' + report.event.completed + '모둠 · 미완료 ' + report.pending.length + '모둠'
+    : state.completed + '/' + eventGroupTotal(state) + '모둠 완료 · 종료 후 최근 행사 기록에서 확인할 수 있어요.';
+  if (state.retry) $('event-close-progress').textContent += ' · 재촬영 진행 중';
+  if (isDirty()) $('event-close-progress').textContent += ' · 편집 중인 사진은 현재 화면에 남아요.';
+  const checkpoint = state.backupCheckpoint;
+  const backup = $('event-close-backup');
+  const changed = [];
+  if (checkpoint && checkpoint.eventRevision !== state.revision) changed.push('모둠 진행·행사 설정');
+  if (checkpoint && checkpoint.roundRevision !== (combined?.revision || 0)) changed.push('촬영대 합산·인쇄 기록');
+  const date = new Intl.DateTimeFormat('ko-KR',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Seoul'});
+  backup.textContent = checkpoint
+    ? '마지막 백업 요청 ' + date.format(new Date(checkpoint.at)) + (changed.length ? ' · 이후 변경 ' + changed.join(', ') : ' · 최신 기록')
+    : '이 기기에서 운영 백업을 요청한 기록이 없어요.';
+  if (status) backup.textContent += ' · ' + status;
+  $('event-close-save').hidden = !state.round;
+}
+
+function setEventCloseWorking(working) {
+  eventWorking = working;
+  syncEventBoardControls();
+  for (const button of $('event-close-dialog').querySelectorAll('button')) button.disabled = working;
+}
+
+on('event-end','click',safe(async () => {
+  if (!eventSession || eventWorking || $('event-close-dialog').open) return;
+  setEventCloseWorking(true);
+  try {
+    await renderEventClose();
+    $('event-close-dialog').showModal();
+  } finally { setEventCloseWorking(false); }
+}));
+on('event-close-dialog','cancel',event => { if (eventWorking) event.preventDefault(); });
+on('event-close-save','click',safe(async () => {
+  if (!eventSession || eventWorking) return;
+  setEventCloseWorking(true);
+  try {
+    await saveRunningEventBackup();
+    await renderEventClose('저장된 파일을 확인해 주세요.');
+  } catch (error) { $('event-close-backup').textContent = error.message; }
+  finally { setEventCloseWorking(false); }
+}));
+on('event-close-confirm','click',safe(async () => {
+  if (!eventSession || eventWorking) return;
+  setEventCloseWorking(true);
+  try {
+    await finishEvent(eventSession,currentEventFileReport());
+    $('event-close-dialog').close();
     eventSession = eventPreset = null;
     resetEventFileReport();
     printConfirmSelection.clear();
@@ -3042,13 +3581,8 @@ on('event-end','click',safe(async () => {
     syncClassroomMode();
     await render();
     message('행사 모드를 종료했어요.');
-  } catch (error) {
-    $($('event-report-dialog').open ? 'event-report-status' : 'event-dialog-current').textContent = error.message;
-  }
-  finally {
-    eventWorking = false;
-    syncEventBoardControls();
-  }
+  } catch (error) { $('event-close-backup').textContent = error.message; }
+  finally { setEventCloseWorking(false); }
 }));
 
 function renderClassroomProgress(filled, count) {

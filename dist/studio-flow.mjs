@@ -1,4 +1,4 @@
-import {eventFilePrefix,eventFilenamePart,eventOutputLabel,eventPrintLabel} from './event-mode.mjs?v=event-operations';
+import {eventFilePrefix,eventFilenamePart,eventOutputLabel,eventOutputRoute,eventOutputVersion,eventPrintLabel} from './event-mode.mjs?v=event-wrapup';
 
 const anchors = {
   'track-finish':{center:600,feet:801,height:560},
@@ -22,13 +22,16 @@ export function suggestedPlacement(background, people) {
 
 function matchEventOutput(name,prefix) {
   if (!name.startsWith(prefix)) return null;
-  const ending = name.slice(prefix.length).match(/^([0-9]{2})모둠_(.+?)(?: ?\(\d+\))?\.(png|pdf)$/i);
+  const ending = name.slice(prefix.length).match(/^([0-9]{2})모둠_(?:r([1-9][0-9]*)_)?(?:v([1-9][0-9]*)_)?(.+?)(?: ?\(\d+\))?\.(png|pdf)$/i);
   if (!ending) return null;
-  const [,number,variant,ext] = ending;
+  const [,number,routeStep,revision,variant,ext] = ending;
+  const route = Number(routeStep ?? 0);
+  const version = Number(revision ?? 0);
+  if (!Number.isSafeInteger(route) || !Number.isSafeInteger(version)) return null;
   const format = ext.toLowerCase();
   if (!(format === 'png' ? /^(완성|작게|[1-4]컷(?:_작게)?)$/.test(variant)
     : /^인쇄_(A4|A6|Letter|4x6)(?:_[1-4]컷)?$/.test(variant))) return null;
-  return {number:Number(number),variant,format};
+  return {number:Number(number),variant,format,route,version};
 }
 
 export function inspectEventFiles(event,names,{acceptLegacy = false} = {}) {
@@ -36,7 +39,7 @@ export function inspectEventFiles(event,names,{acceptLegacy = false} = {}) {
   const legacyPrefix = eventFilenamePart(event.title) + '_';
   const rows = event.groups.map((group,index) => ({
     number:index + 1,group,output:event.outputs?.[index + 1],reprint:!!event.reprint?.includes(index + 1),
-    files:0,duplicates:0,seen:new Set(),png:[],printStatus:eventPrintLabel(event,index + 1)
+    files:0,duplicates:0,older:0,newer:0,seen:new Set(),png:[],printStatus:eventPrintLabel(event,index + 1)
   }));
   let skipped = 0;
   let pendingLegacy = 0;
@@ -54,7 +57,13 @@ export function inspectEventFiles(event,names,{acceptLegacy = false} = {}) {
       pendingLegacy++;
       continue;
     }
-    const {variant,format} = match;
+    const {variant,format,route,version} = match;
+    const order = route - eventOutputRoute(event,row.number) || version - eventOutputVersion(row.output);
+    if (order) {
+      if (order < 0) row.older++;
+      else row.newer++;
+      continue;
+    }
     const key = variant + '.' + format;
     row.files++;
     if (format === 'png') row.png.push(index);
@@ -74,11 +83,15 @@ export function eventReportCsv(event,report) {
   }).join(',');
   const rows = report?.rows || inspectEventFiles(event,[]).rows;
   return '\uFEFF' + [
-    csvLine(['행사','모둠','진행 상태','저장 파일 확인','중복 파일 수','재출력','저장한 컷','행사일','회차','인쇄 상태']),
-    ...rows.map(row => csvLine([event.title,row.number,eventGroupLabels[row.group],
-      !report ? '미점검' : row.files ? row.files + '개' : row.missing ? '누락' : '없음',
-      report ? row.duplicates : '',row.reprint ? '필요' : '',eventOutputLabel(row.output),
-      event.round?.date || '',event.round?.code || '',row.printStatus ?? eventPrintLabel(event,row.number)]))
+    csvLine(['행사','모둠','진행 상태','저장 파일 확인','중복 파일 수','재출력','저장한 컷','행사일','회차','인쇄 상태','확정 사진 버전','이전 파일 수','미확정 파일 수']),
+    ...rows.map(row => {
+      const checked = !!report && row.checked !== false;
+      return csvLine([event.title,row.number,eventGroupLabels[row.group],
+        !checked ? '미점검' : row.files ? row.files + '개' : row.missing ? '누락' : '없음',
+        checked ? row.duplicates : '',row.reprint ? '필요' : '',eventOutputLabel(row.output),
+        event.round?.date || '',event.round?.code || '',row.printStatus ?? eventPrintLabel(event,row.number),
+        row.output ? eventOutputVersion(row.output) || '최초' : '',checked ? row.older ?? 0 : '',checked ? row.newer ?? 0 : '']);
+    })
   ].join('\r\n') + '\r\n';
 }
 

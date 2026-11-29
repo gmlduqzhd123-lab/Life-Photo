@@ -25,7 +25,7 @@ test('retry preserves the previous group and counts through cancel and full repl
   assert.equal(done.outputs[1].captured,4);
   assert.equal(done.completed,1);
   assert.equal(eventPrintLabel(done,1),'출력 대기');
-  assert.equal(canRetryGroup(done,1),false);
+  assert.equal(canRetryGroup(done,1),true);
 });
 
 test('physical print confirmation updates only chosen completed groups and clears their reprint flags',() => {
